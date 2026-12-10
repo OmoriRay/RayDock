@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-drag-dock"
+description = "Enables the drag_dock command without any pre-configured scope."
+commands.allow = ["drag_dock"]
+
+[[permission]]
+identifier = "deny-drag-dock"
+description = "Denies the drag_dock command without any pre-configured scope."
+commands.deny = ["drag_dock"]

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-manage-items"
+description = "Enables the manage_items command without any pre-configured scope."
+commands.allow = ["manage_items"]
+
+[[permission]]
+identifier = "deny-manage-items"
+description = "Denies the manage_items command without any pre-configured scope."
+commands.deny = ["manage_items"]

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-finish-drawer-close"
+description = "Enables the finish_drawer_close command without any pre-configured scope."
+commands.allow = ["finish_drawer_close"]
+
+[[permission]]
+identifier = "deny-finish-drawer-close"
+description = "Denies the finish_drawer_close command without any pre-configured scope."
+commands.deny = ["finish_drawer_close"]

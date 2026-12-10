@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-dock-hit-regions"
+description = "Enables the dock_hit_regions command without any pre-configured scope."
+commands.allow = ["dock_hit_regions"]
+
+[[permission]]
+identifier = "deny-dock-hit-regions"
+description = "Denies the dock_hit_regions command without any pre-configured scope."
+commands.deny = ["dock_hit_regions"]

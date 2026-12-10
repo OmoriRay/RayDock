@@ -1,0 +1,5 @@
+{
+  "identifier": "drag-ghost",
+  "windows": ["drag-ghost"],
+  "permissions": ["core:event:allow-listen", "core:event:allow-unlisten", "allow-snapshot"]
+}

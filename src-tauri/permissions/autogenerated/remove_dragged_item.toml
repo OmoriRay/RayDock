@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-remove-dragged-item"
+description = "Enables the remove_dragged_item command without any pre-configured scope."
+commands.allow = ["remove_dragged_item"]
+
+[[permission]]
+identifier = "deny-remove-dragged-item"
+description = "Denies the remove_dragged_item command without any pre-configured scope."
+commands.deny = ["remove_dragged_item"]

@@ -1,0 +1,14 @@
+{
+  "identifier": "settings",
+  "windows": ["settings"],
+  "permissions": [
+    "core:event:allow-listen", "core:event:allow-unlisten",
+    "core:window:allow-start-dragging", "core:window:allow-internal-toggle-maximize",
+    "core:window:allow-minimize", "core:window:allow-toggle-maximize",
+    "core:window:allow-close", "core:window:allow-is-maximized",
+    "allow-register-flush", "allow-finish-flush", "allow-snapshot", "allow-settings-view", "allow-monitors", "allow-save-settings",
+    "allow-reorder-items", "allow-manage-items", "allow-pick-target", "allow-installed-apps", "allow-terminal-target",
+    "allow-edit-group", "allow-move-shortcut", "allow-pick-group-files", "allow-save-item", "allow-pick-file", "allow-pick-folder", "allow-library-icons",
+    "allow-import-font", "allow-delete-font", "allow-export-backup", "allow-import-backup"
+  ]
+}

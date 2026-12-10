@@ -1,0 +1,9 @@
+{
+  "identifier": "dock",
+  "windows": ["dock"],
+  "permissions": [
+    "core:event:allow-listen", "core:event:allow-unlisten",
+    "allow-set-drop-hover", "allow-register-flush", "allow-finish-flush", "allow-snapshot", "allow-launch-item", "allow-drag-session", "allow-drag-surface", "allow-dock-hit-regions", "allow-move-shortcut", "allow-reorder-items",
+    "allow-drawer-view", "allow-drawer-activity", "allow-toggle-drawer", "allow-remove-dragged-item", "allow-dock-menu", "allow-drag-dock", "allow-show-editor"
+  ]
+}

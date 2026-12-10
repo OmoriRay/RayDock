@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-drag-session"
+description = "Enables the drag_session command without any pre-configured scope."
+commands.allow = ["drag_session"]
+
+[[permission]]
+identifier = "deny-drag-session"
+description = "Denies the drag_session command without any pre-configured scope."
+commands.deny = ["drag_session"]

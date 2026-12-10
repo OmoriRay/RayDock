@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-finish-flush"
+description = "Enables the finish_flush command without any pre-configured scope."
+commands.allow = ["finish_flush"]
+
+[[permission]]
+identifier = "deny-finish-flush"
+description = "Denies the finish_flush command without any pre-configured scope."
+commands.deny = ["finish_flush"]

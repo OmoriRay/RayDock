@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-drawer-activity"
+description = "Enables the drawer_activity command without any pre-configured scope."
+commands.allow = ["drawer_activity"]
+
+[[permission]]
+identifier = "deny-drawer-activity"
+description = "Denies the drawer_activity command without any pre-configured scope."
+commands.deny = ["drawer_activity"]

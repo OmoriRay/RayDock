@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-dock-menu"
+description = "Enables the dock_menu command without any pre-configured scope."
+commands.allow = ["dock_menu"]
+
+[[permission]]
+identifier = "deny-dock-menu"
+description = "Denies the dock_menu command without any pre-configured scope."
+commands.deny = ["dock_menu"]

@@ -1,0 +1,88 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "RayDock",
+  "version": "0.1.94",
+  "identifier": "com.raydock.portable",
+  "build": {
+    "beforeDevCommand": "pnpm dev",
+    "devUrl": "http://127.0.0.1:1420",
+    "beforeBuildCommand": "pnpm build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "dock",
+        "title": "RayDock",
+        "width": 120,
+        "height": 100,
+        "visible": false,
+        "focus": false,
+        "transparent": true,
+        "decorations": false,
+        "skipTaskbar": true,
+        "shadow": false,
+        "resizable": false,
+        "alwaysOnTop": true,
+        "dragDropEnabled": false
+      },
+      {
+        "label": "settings",
+        "url": "index.html?window=settings",
+        "title": "RayDock 设置",
+        "width": 920,
+        "height": 740,
+        "minWidth": 720,
+        "minHeight": 560,
+        "decorations": false,
+        "shadow": true,
+        "resizable": true,
+        "visible": false,
+        "center": true,
+        "backgroundColor": "#f2f2f7",
+        "dragDropEnabled": false
+      },
+      {
+        "label": "drag-ghost",
+        "url": "index.html?window=ghost",
+        "title": "RayDock",
+        "width": 224,
+        "height": 224,
+        "visible": false,
+        "focus": false,
+        "focusable": false,
+        "transparent": true,
+        "decorations": false,
+        "skipTaskbar": true,
+        "backgroundColor": "#00000000",
+        "shadow": false,
+        "resizable": false,
+        "alwaysOnTop": true,
+        "dragDropEnabled": false
+      },
+      {
+        "label": "group-drawer",
+        "url": "index.html?window=drawer",
+        "title": "分组",
+        "width": 480,
+        "height": 260,
+        "visible": false,
+        "focus": false,
+        "transparent": true,
+        "decorations": false,
+        "skipTaskbar": true,
+        "backgroundColor": "#00000000",
+        "shadow": false,
+        "resizable": false,
+        "alwaysOnTop": true,
+        "dragDropEnabled": false
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; img-src 'self' data: blob: http://ray-icon.localhost; font-src 'self' http://ray-icon.localhost; style-src 'self' 'unsafe-inline'; connect-src ipc: http://ipc.localhost",
+      "devCsp": "default-src 'self'; img-src 'self' data: blob: http://ray-icon.localhost; font-src 'self' http://ray-icon.localhost; style-src 'self' 'unsafe-inline'; connect-src ipc: http://ipc.localhost ws://127.0.0.1:1420",
+      "capabilities": ["dock", "settings", "group-drawer", "drag-ghost"]
+    }
+  },
+  "bundle": { "active": true, "icon": ["icons/icon.ico"] }
+}

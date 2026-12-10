@@ -1,0 +1,45 @@
+fn main() {
+    let commands = &[
+        "drag_session",
+        "drag_surface",
+        "dock_hit_regions",
+        "edit_group",
+        "move_shortcut",
+        "pick_group_files",
+        "toggle_drawer",
+        "close_drawer",
+        "finish_drawer_close",
+        "drawer_view",
+        "drawer_activity",
+        "register_flush",
+        "finish_flush",
+        "snapshot",
+        "launch_item",
+        "reorder_items",
+        "manage_items",
+        "installed_apps",
+        "terminal_target",
+        "pick_target",
+        "dock_menu",
+        "remove_dragged_item",
+        "drag_dock",
+        "show_editor",
+        "settings_view",
+        "monitors",
+        "save_settings",
+        "export_backup",
+        "import_backup",
+        "save_item",
+        "set_drop_hover",
+        "pick_file",
+        "pick_folder",
+        "library_icons",
+        "import_font",
+        "delete_font",
+    ];
+    tauri_build::try_build(
+        tauri_build::Attributes::new()
+            .app_manifest(tauri_build::AppManifest::new().commands(commands)),
+    )
+    .expect("build RayDock resources");
+}

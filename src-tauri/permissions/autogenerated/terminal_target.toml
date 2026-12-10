@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-terminal-target"
+description = "Enables the terminal_target command without any pre-configured scope."
+commands.allow = ["terminal_target"]
+
+[[permission]]
+identifier = "deny-terminal-target"
+description = "Denies the terminal_target command without any pre-configured scope."
+commands.deny = ["terminal_target"]
