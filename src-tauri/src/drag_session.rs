@@ -56,10 +56,16 @@ impl Bounds {
 #[derive(Deserialize)]
 struct Slot {
     id: Uuid,
-    #[serde(default)]
-    group: bool,
+    #[serde(rename = "groupBounds")]
+    group_bounds: Option<Bounds>,
     center: Option<f64>,
     bounds: Bounds,
+}
+
+impl Slot {
+    fn contains(&self, p: Point) -> bool {
+        self.bounds.contains(p) || self.group_bounds.is_some_and(|bounds| bounds.contains(p))
+    }
 }
 
 #[derive(Deserialize)]
@@ -77,25 +83,28 @@ impl Surface {
             return None;
         }
         let matches = |s: &Slot, stick: bool| {
-            if !s.group || Some(s.id) == exclude {
+            let Some(bounds) = s.group_bounds else {
+                return false;
+            };
+            if Some(s.id) == exclude {
                 return false;
             }
             let (start, end, axis, c_start, c_end, cross) = if self.vertical {
                 (
-                    s.bounds.top,
-                    s.bounds.bottom,
+                    bounds.top,
+                    bounds.bottom,
                     p.y,
-                    s.bounds.left,
-                    s.bounds.right,
+                    bounds.left,
+                    bounds.right,
                     p.x,
                 )
             } else {
                 (
-                    s.bounds.left,
-                    s.bounds.right,
+                    bounds.left,
+                    bounds.right,
                     p.x,
-                    s.bounds.top,
-                    s.bounds.bottom,
+                    bounds.top,
+                    bounds.bottom,
                     p.y,
                 )
             };
@@ -106,7 +115,7 @@ impl Surface {
                     && axis <= end + 2.
             } else {
                 let inset = (end - start) * 0.14;
-                s.bounds.contains(p) && axis >= start + inset && axis <= end - inset
+                bounds.contains(p) && axis >= start + inset && axis <= end - inset
             }
         };
         if let Some(id) = sticky {
@@ -227,7 +236,7 @@ fn route(
             }
         }
         if surface.bounds.contains(p)
-            || (surface.group.is_none() && surface.slots.iter().any(|slot| slot.bounds.contains(p)))
+            || (surface.group.is_none() && surface.slots.iter().any(|slot| slot.contains(p)))
         {
             return if shortcut {
                 Route::Move {
@@ -321,11 +330,32 @@ fn local(p: POINT, origin: POINT, scale: f64) -> Point {
     }
 }
 
+fn dock_source_route(detached: bool, group: Option<Uuid>, releasing: bool) -> Route {
+    // Keep the source attached for spring-open hover until the actual drop.
+    match group {
+        Some(_) if releasing => Route::Move {
+            group,
+            before: None,
+        },
+        Some(_) => Route::Local,
+        None if detached => Route::Remove,
+        None => Route::Local,
+    }
+}
+
+fn guard_drawer(route: Route, inside_envelope: bool) -> Route {
+    if route == Route::Remove && inside_envelope {
+        Route::Blocked
+    } else {
+        route
+    }
+}
+
 fn sample(
     app: &AppHandle,
     state: &Drags,
     s: &mut Session,
-    release: Option<Point>,
+    release: Option<(Point, Option<Uuid>)>,
 ) -> Result<Route> {
     let source = origin(hwnd(app, s.owner())?)?;
     let mut cursor = POINT::default();
@@ -333,7 +363,7 @@ fn sample(
         GetCursorPos(&mut cursor)?;
     }
     // A release belongs to the captured pointer-up, even if IPC completes after the mouse moves.
-    if let Some(p) = release {
+    if let Some((p, _)) = release {
         cursor = POINT {
             x: source.x + (p.x * s.scale).round() as i32,
             y: source.y + (p.y * s.scale).round() as i32,
@@ -347,8 +377,15 @@ fn sample(
         s.switched = true;
     }
     let same_drawer = !s.switched && card.is_some_and(|(id, _)| Some(id) == s.parent);
+    let mut source_group = None;
     let detached = if s.owner() == DOCK {
         let dock = state.dock.lock().expect("drag surface");
+        if s.shortcut {
+            // Pointer-up may precede the last frame's surface IPC.
+            source_group = release
+                .and_then(|(_, group)| group)
+                .or_else(|| dock.as_ref()?.group_hit(point, None, None));
+        }
         dock.as_ref().map_or_else(
             || s.source.detached(point, floating),
             |surface| {
@@ -358,7 +395,7 @@ fn sample(
                     && !surface
                         .slots
                         .iter()
-                        .any(|slot| slot.id != s.id && slot.bounds.contains(point))
+                        .any(|slot| slot.id != s.id && slot.contains(point))
             },
         )
     } else {
@@ -387,9 +424,6 @@ fn sample(
             route(detached, s.shortcut, None, None, drawer_hit),
             drawer_hit.map(|(_, p)| p),
         )
-    } else if drawer_hit.is_none() && target_card.is_some_and(|(_, rect)| rect.contains(cursor)) {
-        // A spring switch can show its HWND before the new grid has published its slots.
-        (Route::Blocked, None)
     } else if s.parent.is_some() {
         drop(drawer_surface);
         let dock_hwnd = hwnd(app, DOCK)?;
@@ -412,8 +446,16 @@ fn sample(
         target_dock = matches!(resolved, Route::Move { .. });
         (resolved, dock_hit.map(|(_, p)| p))
     } else {
-        (route(detached, s.shortcut, None, None, None), None)
+        (
+            dock_source_route(detached, source_group, release.is_some()),
+            None,
+        )
     };
+    // The grid can still be missing or cover only part of the swept card.
+    let route = guard_drawer(
+        route,
+        target_card.is_some_and(|(_, rect)| rect.contains(cursor)),
+    );
     if release.is_some() {
         s.release_point = Some(cursor);
         return Ok(route);
@@ -721,6 +763,7 @@ pub enum Request {
     },
     Drop {
         point: Point,
+        group: Option<Uuid>,
     },
     Cancel,
 }
@@ -822,7 +865,7 @@ fn handle(app: &AppHandle, owner: &str, token: Uuid, request: Request) -> Result
     };
     let result = match request {
         Request::Cancel => Ok(Route::Blocked),
-        Request::Drop { point } => sample(app, &state, s, Some(point)),
+        Request::Drop { point, group } => sample(app, &state, s, Some((point, group))),
         Request::Begin { .. } => unreachable!(),
     };
     let result = result.and_then(|route| {
@@ -877,19 +920,19 @@ mod tests {
             slots: vec![
                 Slot {
                     id: a,
-                    group: false,
+                    group_bounds: None,
                     center: None,
                     bounds: rect(0., 0., 50., 50.),
                 },
                 Slot {
                     id: b,
-                    group: false,
+                    group_bounds: None,
                     center: None,
                     bounds: rect(50., 0., 100., 50.),
                 },
                 Slot {
                     id: c,
-                    group: false,
+                    group_bounds: None,
                     center: None,
                     bounds: rect(0., 50., 50., 100.),
                 },
@@ -962,19 +1005,19 @@ mod tests {
             slots: vec![
                 Slot {
                     id: source_group,
-                    group: true,
+                    group_bounds: Some(rect(0., 0., 100., 60.)),
                     center: Some(50.),
                     bounds: rect(0., 0., 100., 60.),
                 },
                 Slot {
                     id: target_group,
-                    group: true,
+                    group_bounds: Some(rect(100., 0., 200., 60.)),
                     center: Some(150.),
                     bounds: rect(100., 0., 200., 60.),
                 },
                 Slot {
                     id: shortcut,
-                    group: false,
+                    group_bounds: None,
                     center: Some(250.),
                     bounds: rect(200., 0., 300., 60.),
                 },
@@ -1050,6 +1093,56 @@ mod tests {
                 before: None
             }
         );
+    }
+
+    #[test]
+    fn lifted_group_beyond_rail_wins_without_moving_reorder_slots() {
+        let group = Uuid::new_v4();
+        let mut dock = Surface {
+            group: None,
+            scale: 1.,
+            vertical: false,
+            bounds: rect(0., 0., 100., 50.),
+            slots: vec![Slot {
+                id: group,
+                center: Some(75.),
+                bounds: rect(50., 0., 100., 50.),
+                group_bounds: Some(rect(100., 100., 200., 200.)),
+            }],
+        };
+        for vertical in [false, true] {
+            dock.vertical = vertical;
+            let p = Point { x: 150., y: 150. };
+            let hit = dock.group_hit(p, None, None);
+            assert!(dock.bounds.detached(p, false));
+            assert_eq!(dock_source_route(true, hit, false), Route::Local);
+            let expected = Route::Move {
+                group: Some(group),
+                before: None,
+            };
+            assert_eq!(dock_source_route(true, hit, true), expected);
+            assert_eq!(route(true, true, None, None, Some((&dock, p))), expected);
+            assert_eq!(dock.before(Point { x: 76., y: 76. }), None);
+            let rim = Point { x: 105., y: 105. };
+            assert_eq!(
+                route(true, true, None, None, Some((&dock, rim))),
+                Route::Move {
+                    group: None,
+                    before: None
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn unsettled_drawer_blocks_only_destructive_routes_inside_swept_bounds() {
+        assert_eq!(guard_drawer(Route::Remove, true), Route::Blocked);
+        assert_eq!(guard_drawer(Route::Remove, false), Route::Remove);
+        let valid = Route::Move {
+            group: Some(Uuid::new_v4()),
+            before: None,
+        };
+        assert_eq!(guard_drawer(valid, true), valid);
     }
 
     #[test]

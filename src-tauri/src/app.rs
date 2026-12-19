@@ -8,7 +8,7 @@ use crate::{
     group_drawer,
     icon_extract::{IconPixels, Worker},
     icon_library, launch, settings_window, tray,
-    win32::{autohide, dock_hit::DockHitTest, positioning, webview::StartupArguments},
+    win32::{autohide, dock_hit::DockHitTest, menu_owner, positioning, webview::StartupArguments},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -30,18 +30,15 @@ use tauri::{
     ipc::Channel,
     AppHandle, Emitter, Manager, State as Managed, WebviewWindow, WindowEvent,
 };
-use tauri_plugin_autostart::ManagerExt;
 use uuid::Uuid;
 use windows::Win32::{
-    Foundation::{HWND, LPARAM, POINT, WPARAM},
-    UI::WindowsAndMessaging::{
-        GetCursorPos, LoadCursorW, PostMessageW, SetCursor, SetForegroundWindow, IDC_ARROW, WM_NULL,
-    },
+    Foundation::{HWND, POINT},
+    UI::WindowsAndMessaging::{GetCursorPos, LoadCursorW, SetCursor, IDC_ARROW},
 };
 
 #[derive(Default)]
 pub struct Interaction {
-    menu: AtomicBool,
+    pub(crate) menu: AtomicBool,
     pub(crate) reordering: AtomicBool,
     pub(crate) dropping: AtomicBool,
     pub moving: AtomicBool,
@@ -49,6 +46,10 @@ pub struct Interaction {
 }
 
 impl Interaction {
+    fn begin_menu(&self) -> bool {
+        !self.moving.load(Acquire) && !self.menu.swap(true, std::sync::atomic::Ordering::AcqRel)
+    }
+
     pub fn active(&self) -> bool {
         self.menu.load(Relaxed) || self.reordering.load(Relaxed) || self.dropping.load(Relaxed)
     }
@@ -68,11 +69,17 @@ impl Drop for InteractionGuard<'_> {
     }
 }
 
+enum ConfigWrite<'a> {
+    Save,
+    Reload,
+    Restore(backup::RestoreMarker<'a>),
+}
+
 pub struct State {
     dir: PathBuf,
     pub(crate) snapshot: RwLock<Snapshot>,
     changes: Mutex<()>,
-    assets: StdMutex<()>,
+    assets: RwLock<()>,
     close: Mutex<()>,
     clients: StdMutex<HashMap<String, FlushClient>>,
     flush_request: AtomicU32,
@@ -131,7 +138,7 @@ impl State {
                 custom_fonts,
             }),
             changes: Mutex::new(()),
-            assets: StdMutex::new(()),
+            assets: RwLock::new(()),
             worker: Worker::start()?,
             recycle_icons: OnceLock::new(),
             recycle_sync: Mutex::new(()),
@@ -155,26 +162,26 @@ impl State {
     }
 
     fn commit(&self, app: &AppHandle, config: Config) -> Result<u64> {
-        self.apply_config(app, config, true, false)
+        self.apply_config(app, config, ConfigWrite::Save)
     }
 
-    fn apply_config(
-        &self,
-        app: &AppHandle,
-        config: Config,
-        save: bool,
-        restoring: bool,
-    ) -> Result<u64> {
+    fn apply_config(&self, app: &AppHandle, config: Config, write: ConfigWrite<'_>) -> Result<u64> {
+        let restoring = matches!(write, ConfigWrite::Restore(_));
         let custom_fonts = fonts::scan(&self.dir)?;
         let previous = self.current().settings;
         let autostart = restoring || config.settings.autostart != previous.autostart;
         let theme = config.settings.settings_theme;
-        if autostart {
-            set_autostart(app, config.settings.autostart)?;
-        }
-        if let Err(err) = if save { config.save(&self.dir) } else { Ok(()) } {
-            if autostart {
-                if let Err(rollback) = set_autostart(app, previous.autostart) {
+        let undo = autostart
+            .then(|| set_autostart(config.settings.autostart))
+            .transpose()?;
+        let result = match write {
+            ConfigWrite::Save => config.save(&self.dir),
+            ConfigWrite::Reload => Ok(()),
+            ConfigWrite::Restore(marker) => marker.commit(),
+        };
+        if let Err(err) = result {
+            if let Some(undo) = undo {
+                if let Err(rollback) = undo() {
                     report(app, format!("无法恢复随 Windows 启动设置：{rollback}"));
                 }
             }
@@ -482,6 +489,16 @@ async fn drain_webview(state: &State, label: &str) -> Result<()> {
     Ok(())
 }
 
+fn close_flush(exit: bool, label: &str, result: Result<()>) -> Result<()> {
+    if !exit {
+        return result;
+    }
+    if let Err(err) = result {
+        eprintln!("退出时无法保存 {label}：{err}");
+    }
+    Ok(())
+}
+
 pub fn request_close(app: &AppHandle, exit: bool) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
@@ -492,12 +509,10 @@ pub fn request_close(app: &AppHandle, exit: bool) {
             return;
         }
         let result: Result<()> = async {
-            if settings.is_some() {
-                drain_webview(&state, "settings").await?;
-            }
-            if exit {
-                drain_webview(&state, "dock").await?;
-                drain_webview(&state, "group-drawer").await?;
+            for label in ["settings", "dock", "group-drawer"] {
+                if exit || label == "settings" {
+                    close_flush(exit, label, drain_webview(&state, label).await)?;
+                }
             }
             let _guard = state.changes.lock().await;
             let (send, mut receive) = channel(1);
@@ -505,9 +520,14 @@ pub fn request_close(app: &AppHandle, exit: bool) {
             app.run_on_main_thread(move || {
                 let result: Result<()> = (|| {
                     if let Some(window) = settings {
-                        track_bounds(&handle, HWND(window.hwnd()?.0))?;
-                        flush_bounds(&handle.state::<State>(), true)?;
-                        window.hide()?;
+                        let save_bounds = || -> Result<()> {
+                            track_bounds(&handle, HWND(window.hwnd()?.0))?;
+                            flush_bounds(&handle.state::<State>(), true)
+                        };
+                        close_flush(exit, "settings bounds", save_bounds())?;
+                        if !exit {
+                            window.hide()?;
+                        }
                     }
                     if exit {
                         // Wry exits after the last Destroyed event, after WebView2 teardown.
@@ -597,17 +617,23 @@ async fn drag_dock(app: AppHandle, state: Managed<'_, State>, window: WebviewWin
 }
 
 async fn move_dock(app: &AppHandle, state: &State, window: WebviewWindow) -> Result<()> {
+    if state.interaction.menu.load(Acquire) {
+        return Ok(());
+    }
     let _changes = state.changes.lock().await;
     let config = Config::read_saved(&state.dir)?;
     if config.settings.position_locked {
         return Ok(());
     }
-    state.interaction.moving.store(true, Relaxed);
+    state.interaction.moving.store(true, Release);
     let _moving = InteractionGuard(&state.interaction.moving);
     let (send, mut receive) = channel(1);
     let settings = config.settings.clone();
     app.run_on_main_thread(move || {
         let result = (|| {
+            if window.state::<State>().interaction.menu.load(Acquire) {
+                return Ok(None);
+            }
             group_drawer::update_dock(window.app_handle(), None)?;
             positioning::drag_window(HWND(window.hwnd()?.0), &settings)
         })();
@@ -813,14 +839,36 @@ async fn terminal_target() -> Reply<&'static str> {
     .map_err(|e| e.to_string())
 }
 
+fn picker_directory(initial_dir: Option<&str>) -> Option<&Path> {
+    let target = initial_dir?.trim();
+    if target.is_empty() || launch::is_url(target) || launch::is_shell_target(target) {
+        return None;
+    }
+    Path::new(target).ancestors().find(|path| path.is_dir())
+}
+
+fn target_dialog(window: &WebviewWindow, initial_dir: Option<String>) -> rfd::AsyncFileDialog {
+    let dialog = rfd::AsyncFileDialog::new().set_parent(window);
+    match picker_directory(initial_dir.as_deref()) {
+        Some(dir) => dialog.set_directory(dir),
+        None => dialog,
+    }
+}
+
+#[tauri::command]
+async fn open_target_location(path: String) -> Reply<()> {
+    reply(launch::open_target_location(path.trim()))
+}
+
 #[tauri::command]
 async fn pick_target(
     app: AppHandle,
     window: WebviewWindow,
     state: Managed<'_, State>,
     folder: bool,
+    initial_dir: Option<String>,
 ) -> Reply<Option<(PathBuf, String, Option<Vec<u8>>)>> {
-    let dialog = rfd::AsyncFileDialog::new().set_parent(&window);
+    let dialog = target_dialog(&window, initial_dir);
     let picked = if folder {
         dialog.pick_folder().await
     } else {
@@ -866,15 +914,50 @@ async fn reorder_items(
     reply(state.commit(&app, config))
 }
 
-fn set_autostart(app: &AppHandle, enabled: bool) -> Result<()> {
-    let manager = app.autolaunch();
-    if enabled {
-        // Always refresh the Run entry so upgrading or moving the portable exe updates its path.
-        manager.enable()?;
-    } else if manager.is_enabled()? {
-        manager.disable()?;
-    }
-    Ok(())
+const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const STARTUP_ENTRY: &str = "RayDock";
+
+fn startup_command(exe: &Path) -> String {
+    format!("\"{}\"", exe.display())
+}
+
+fn set_autostart(enabled: bool) -> Result<impl FnOnce() -> io::Result<()>> {
+    use winreg::{
+        enums::{HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE},
+        RegKey,
+    };
+    let exe = std::env::current_exe()?;
+    let (run, _) = RegKey::predef(HKEY_CURRENT_USER)
+        .create_subkey_with_flags(RUN, KEY_QUERY_VALUE | KEY_SET_VALUE)?;
+    let previous: Option<String> = match run.get_value(STARTUP_ENTRY) {
+        Ok(value) => Some(value),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err.into()),
+    };
+    let command = startup_command(&exe);
+    let changed = if enabled {
+        run.set_value(STARTUP_ENTRY, &command)?;
+        true
+    } else {
+        let directory = exe.parent().expect("portable directory").canonicalize()?;
+        let owned = previous
+            .as_ref()
+            .is_some_and(|value| is_sibling_startup_exe(value, &directory));
+        if owned {
+            run.delete_value(STARTUP_ENTRY)?;
+        }
+        owned
+    };
+    // A failed save/restore must also preserve another portable copy's registration.
+    Ok(move || {
+        if changed {
+            match previous {
+                Some(value) => run.set_value(STARTUP_ENTRY, &value)?,
+                None => run.delete_value(STARTUP_ENTRY)?,
+            }
+        }
+        Ok(())
+    })
 }
 
 fn remove_legacy_autostart(data: &Path) -> Result<()> {
@@ -883,22 +966,32 @@ fn remove_legacy_autostart(data: &Path) -> Result<()> {
         RegKey,
     };
 
-    const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-    const LEGACY_ENTRY: &str = "AeroDock";
     let directory = data.parent().expect("portable directory").canonicalize()?;
-    for hive in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
-        let hive = RegKey::predef(hive);
-        let command: String = match hive
-            .open_subkey_with_flags(RUN, KEY_QUERY_VALUE)
-            .and_then(|run| run.get_value(LEGACY_ENTRY))
-        {
-            Ok(command) => command,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(err.into()),
+    for (hive, name) in [
+        (HKEY_CURRENT_USER, "AeroDock"),
+        (HKEY_LOCAL_MACHINE, "AeroDock"),
+        (HKEY_LOCAL_MACHINE, STARTUP_ENTRY),
+    ] {
+        let remove = || -> io::Result<()> {
+            let root = RegKey::predef(hive);
+            let command: String = root
+                .open_subkey_with_flags(RUN, KEY_QUERY_VALUE)?
+                .get_value(name)?;
+            if is_sibling_startup_exe(&command, &directory) {
+                root.open_subkey_with_flags(RUN, KEY_SET_VALUE)?
+                    .delete_value(name)?;
+            }
+            Ok(())
         };
-        if is_sibling_startup_exe(&command, &directory) {
-            hive.open_subkey_with_flags(RUN, KEY_SET_VALUE)?
-                .delete_value(LEGACY_ENTRY)?;
+        match remove() {
+            Ok(()) => (),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err)
+                if hive == HKEY_LOCAL_MACHINE && err.kind() == io::ErrorKind::PermissionDenied =>
+            {
+                continue
+            }
+            Err(err) => return Err(err.into()),
         }
     }
     Ok(())
@@ -957,8 +1050,8 @@ async fn export_backup(app: AppHandle, window: WebviewWindow) -> Reply<Option<Ba
             let state = app.state::<State>();
             let _changes = state.changes.blocking_lock();
             flush_bounds(&state, true)?;
-            let _assets = state.assets.lock().expect("portable assets lock");
-            backup::export(&state.dir, destination.path(), &state.current())
+            let _assets = state.assets.write().expect("portable assets lock");
+            backup::export(&state.dir, destination.path())
         })
         .await
         .map_err(Into::into)
@@ -983,9 +1076,11 @@ async fn import_backup(app: AppHandle, window: WebviewWindow) -> Reply<Option<Re
             let state = handle.state::<State>();
             let staged = StagedBackup::read(&state.dir, source.path())?;
             let _changes = state.changes.blocking_lock();
-            let _assets = state.assets.lock().expect("portable assets lock");
-            let summary = staged.apply(&state.dir, |config| {
-                state.apply_config(&handle, config, false, true).map(|_| ())
+            let _assets = state.assets.write().expect("portable assets lock");
+            let summary = staged.apply(&state.dir, |config, marker| {
+                state
+                    .apply_config(&handle, config, ConfigWrite::Restore(marker))
+                    .map(|_| ())
             })?;
             let snapshot = state.snapshot.read().expect("configuration lock").clone();
             Ok(RestoreResult { snapshot, summary })
@@ -1040,7 +1135,7 @@ fn change_font(
     let path = dir.join(file);
     let mut config = Config::read_saved(&state.dir)?;
     // Stage the old file on the same volume until both the asset and config are committed.
-    let backup = tempfile::tempdir_in(&dir)?;
+    let backup = tempfile::tempdir_in(&state.dir)?;
     let original = backup.path().join("original");
     let existed = path.try_exists()?;
     if existed {
@@ -1100,6 +1195,7 @@ struct Draft {
     args: String,
     #[serde(default)]
     run_as_admin: bool,
+    icon_source: Option<PathBuf>,
     icon_path: Option<PathBuf>,
     icon_pixels: Option<IconPixels>,
     icon_shape: Option<config::IconShape>,
@@ -1117,47 +1213,67 @@ fn write_png(state: &State, id: Uuid, bytes: &[u8]) -> Result<()> {
     })
 }
 
-async fn restore_icon(app: &AppHandle, state: &State, id: Uuid, shortcut: &Shortcut) -> Result<()> {
+async fn restore_icon(
+    app: &AppHandle,
+    state: &State,
+    id: Uuid,
+    shortcut: &Shortcut,
+    asset_revision: u64,
+) -> Result<()> {
     if shortcut.path.eq_ignore_ascii_case(launch::RECYCLE_BIN) {
         return Ok(());
     }
     let path = Path::new(&shortcut.path);
     let cached = state.icon_file(id);
-    if cached.try_exists()?
-        || (!launch::is_shell_target(&shortcut.path)
-            && (!path.is_absolute() || !path.try_exists()?))
     {
+        let _assets = state.assets.read().expect("portable assets lock");
+        if cached.try_exists()? {
+            return Ok(());
+        }
+    }
+    if !launch::is_shell_target(&shortcut.path) && (!path.is_absolute() || !path.try_exists()?) {
         return Ok(());
     }
     let png = state.worker.extract(path.to_owned()).await?.png?;
 
     let _guard = state.changes.lock().await;
-    let mut config = Config::read_saved(&state.dir)?;
-    let parent = config.parent(id);
-    let Some(current) = config
-        .siblings(parent)?
-        .iter_mut()
-        .find_map(|item| match item {
-            Item::Shortcut {
-                id: item_id,
-                shortcut,
-            } if *item_id == id => Some(shortcut),
-            _ => None,
-        })
-    else {
+    if state
+        .snapshot
+        .read()
+        .expect("configuration lock")
+        .asset_revision
+        != asset_revision
+    {
         return Ok(());
+    }
+    let mut config = Config::read_saved(&state.dir)?;
+    if !restore_missing_icon(&mut config, id, shortcut, &cached)? {
+        return Ok(());
+    }
+    commit_with_icon(app, state, config, id, Some(&png))
+}
+
+fn restore_missing_icon(
+    config: &mut Config,
+    id: Uuid,
+    shortcut: &Shortcut,
+    cached: &Path,
+) -> Result<bool> {
+    let Ok(mut current) = config.shortcut(id).cloned() else {
+        return Ok(false);
     };
     if current.path != shortcut.path
         || current.icon_revision != shortcut.icon_revision
         || current.custom_icon != shortcut.custom_icon
         || cached.try_exists()?
     {
-        return Ok(());
+        return Ok(false);
     }
 
     current.icon_revision = current.icon_revision.checked_add(1).unwrap_or(1);
     current.custom_icon = false;
-    commit_with_icon(app, state, config, id, Some(&png))
+    config.upsert_shortcut(id, current);
+    Ok(true)
 }
 
 fn config_for_draft(
@@ -1181,7 +1297,7 @@ fn config_for_draft(
                 current == &expected
             })
         {
-            state.apply_config(app, config, false, false)?;
+            state.apply_config(app, config, ConfigWrite::Reload)?;
             return Err("快捷方式已更改，请重新打开编辑器后再保存。".into());
         }
     }
@@ -1195,6 +1311,19 @@ async fn prepare_shortcut(
 ) -> Result<(Shortcut, Option<Vec<u8>>, bool)> {
     if draft.group_id.is_some() && draft.id.is_some() {
         return Err("移动现有快捷方式请使用移入分组。".into());
+    }
+    // Re-read a picked link in case its target changed since the catalog scan.
+    if let Some(source) = draft
+        .icon_source
+        .filter(|p| draft.id.is_none() && p.is_file())
+    {
+        launch::validate(&source.to_string_lossy(), "", "")?;
+        let icon = state.worker.extract(source.clone()).await?;
+        let (shortcut, png) = dropped_shortcut(&source, icon);
+        let png = png
+            .map_err(|err| report(app, format!("{}: {err}", shortcut.name)))
+            .ok();
+        return Ok((shortcut, png, true));
     }
     let path = draft.path.trim().to_owned();
     let working_dir = draft.working_dir.trim().to_owned();
@@ -1287,6 +1416,7 @@ async fn prepare_shortcut(
 async fn store_item(app: &AppHandle, state: &State, draft: Draft) -> Result<Uuid> {
     let existing = draft.id;
     let group = draft.group_id;
+    let importing_link = existing.is_none() && draft.icon_source.is_some();
     let expected = draft.expected.clone();
     let (mut shortcut, png, refresh) = prepare_shortcut(app, state, draft).await?;
     let mut config = config_for_draft(app, state, existing, expected.as_ref())?;
@@ -1301,9 +1431,9 @@ async fn store_item(app: &AppHandle, state: &State, draft: Draft) -> Result<Uuid
         }
     }
     let id = existing.unwrap_or_else(Uuid::new_v4);
-    if let Some(group) = group {
-        if !config.insert_import(Some(group), None, id, shortcut)? {
-            return Err("分组中已存在此目标。".into());
+    if group.is_some() || importing_link {
+        if !config.insert_import(group, None, id, shortcut)? {
+            return Err("当前位置已存在此目标。".into());
         }
     } else {
         config.upsert_shortcut(id, shortcut);
@@ -1395,6 +1525,7 @@ async fn sync_recycle_bin(app: &AppHandle, state: &State, startup: bool) -> Resu
     }
     let full = state.worker.bin_has_items().await?;
     {
+        let _assets = state.assets.read().expect("portable assets lock");
         let snapshot = state.snapshot.read().expect("configuration lock");
         if recycle_updates(state, &snapshot.config, full, startup)?.is_empty() {
             return Ok(());
@@ -1465,6 +1596,21 @@ async fn refresh_item_icon(app: &AppHandle, state: &State, id: Uuid) -> Result<(
 }
 
 async fn repair_icons_in_background(app: AppHandle) {
+    let state = app.state::<State>();
+    let (config, asset_revision) = {
+        let snapshot = state.snapshot.read().expect("configuration lock");
+        (snapshot.config.clone(), snapshot.asset_revision)
+    };
+    for item in config.all_items() {
+        if let Item::Shortcut { id, shortcut } = item {
+            if let Err(err) = restore_icon(&app, &state, *id, shortcut, asset_revision).await {
+                report(&app, format!("无法恢复 {} 的图标：{err}", shortcut.name));
+            }
+        }
+    }
+    if let Err(err) = sync_recycle_bin(&app, &state, true).await {
+        report(&app, format!("无法同步回收站图标：{err}"));
+    }
     if let Err(err) = repair_small_icons(&app).await {
         eprintln!("后台修复缩小图标失败：{err}");
     }
@@ -1495,7 +1641,11 @@ async fn repair_small_icons(app: &AppHandle) -> Result<()> {
             ))
         })
         .collect();
-    let mut repairs = state.worker.repair_small_icons(shortcuts).await?;
+    let handle = app.clone();
+    let mut repairs = tauri::async_runtime::spawn_blocking(move || {
+        crate::icon_extract::repair_small_icons(shortcuts, &handle.state::<State>().assets)
+    })
+    .await??;
     if repairs.is_empty() {
         return Ok(());
     }
@@ -1584,9 +1734,8 @@ async fn pick_file(
 }
 
 #[tauri::command]
-async fn pick_folder(window: WebviewWindow) -> Reply<Option<PathBuf>> {
-    Ok(rfd::AsyncFileDialog::new()
-        .set_parent(&window)
+async fn pick_folder(window: WebviewWindow, initial_dir: Option<String>) -> Reply<Option<PathBuf>> {
+    Ok(target_dialog(&window, initial_dir)
         .pick_folder()
         .await
         .map(|handle| handle.path().to_owned()))
@@ -1603,54 +1752,67 @@ async fn library_icons(state: Managed<'_, State>) -> Reply<Vec<icon_library::Lib
     )
 }
 
-fn asset_response(
-    state: &State,
-    uri: &tauri::http::Uri,
-    settings: bool,
-) -> Result<(&'static str, Vec<u8>)> {
-    let path = uri.path().trim_start_matches('/');
-    if let Some(encoded) = path.strip_prefix("fonts/") {
-        let _assets = state.assets.lock().expect("portable assets lock");
-        let file = percent_encoding::percent_decode_str(encoded).decode_utf8()?;
-        let mime = fonts::mime(&file)?;
-        let path = fonts::directory(&state.dir)?.join(file.as_ref());
+fn asset_path(uri: &tauri::http::Uri) -> Result<(std::borrow::Cow<'_, str>, &'static str)> {
+    let path =
+        percent_encoding::percent_decode_str(uri.path().trim_start_matches('/')).decode_utf8()?;
+    let policy = if path.starts_with("library/") {
+        "private, max-age=3600"
+    } else {
+        "no-store"
+    };
+    Ok((path, policy))
+}
+
+fn preview_png(
+    dir: &Path,
+    assets: &RwLock<()>,
+    target: &str,
+    extract: impl FnOnce() -> Result<Vec<u8>>,
+) -> Result<Vec<u8>> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut key = DefaultHasher::new();
+    target.hash(&mut key);
+    let root = dir.join("cache/preview");
+    let cache = root.join(format!("{:016x}.png", key.finish()));
+    {
+        let _assets = assets.read().expect("portable assets lock");
+        if cache.try_exists()? {
+            return Ok(fs::read(cache)?);
+        }
+    }
+    let png = extract()?;
+    let _assets = assets.read().expect("portable assets lock");
+    if cache.try_exists()? {
+        return Ok(fs::read(cache)?);
+    }
+    fs::create_dir_all(root)?;
+    config::atomic_write(&cache, |file| Ok(file.write_all(&png)?))?;
+    Ok(png)
+}
+
+fn asset_response(state: &State, path: &str, settings: bool) -> Result<(&'static str, Vec<u8>)> {
+    if let Some(file) = path.strip_prefix("fonts/") {
+        let _assets = state.assets.read().expect("portable assets lock");
+        let mime = fonts::mime(file)?;
+        let path = fonts::directory(&state.dir)?.join(file);
         return Ok((mime, fonts::read(&path)?));
     }
     if let Ok(id) = Uuid::parse_str(path.strip_suffix(".png").unwrap_or(path)) {
-        let _assets = state.assets.lock().expect("portable assets lock");
+        let _assets = state.assets.read().expect("portable assets lock");
         return Ok(("image/png", fs::read(state.icon_file(id))?));
     }
-    if settings {
-        if let Some(target) = percent_encoding::percent_decode_str(path)
-            .decode_utf8()?
-            .strip_prefix("preview/")
-        {
-            use std::hash::{DefaultHasher, Hash, Hasher};
-            launch::validate(target, "", "")?;
-            let _assets = state.assets.lock().expect("portable assets lock");
-            let mut key = DefaultHasher::new();
-            target.hash(&mut key);
-            let cache = state
-                .dir
-                .join("icons")
-                .join(format!("preview-{:016x}.png", key.finish()));
-            if cache.try_exists()? {
-                return Ok(("image/png", fs::read(cache)?));
-            }
-            let png = crate::icon_extract::extract(Path::new(target))?.png?;
-            config::atomic_write(&cache, |file| Ok(file.write_all(&png)?))?;
-            return Ok(("image/png", png));
-        }
-    }
-    let path = PathBuf::from(
-        percent_encoding::percent_decode_str(path)
-            .decode_utf8()?
-            .as_ref(),
-    );
     if !settings {
         return Err("Image path is outside the dock icon cache and picker.".into());
     }
-    let path = state.image_path(&path)?;
+    if let Some(target) = path.strip_prefix("preview/") {
+        launch::validate(target, "", "")?;
+        let png = preview_png(&state.dir, &state.assets, target, || {
+            crate::icon_extract::extract(Path::new(target))?.png
+        })?;
+        return Ok(("image/png", png));
+    }
+    let _assets = state.assets.read().expect("portable assets lock");
+    let path = state.image_path(Path::new(path))?;
     let fallback_mime = if let Some(mime) = icon_library::mime(&path) {
         mime
     } else {
@@ -1688,6 +1850,31 @@ fn dropped_name(path: &Path) -> Option<String> {
     part.map(|name| name.to_string_lossy().into_owned())
 }
 
+fn dropped_shortcut(
+    path: &Path,
+    icon: crate::icon_extract::Extracted,
+) -> (Shortcut, Result<Vec<u8>>) {
+    let mut shortcut = Shortcut {
+        name: dropped_name(path).unwrap_or(icon.name),
+        path: path.to_string_lossy().into_owned(),
+        working_dir: String::new(),
+        args: String::new(),
+        run_as_admin: false,
+        icon_revision: u64::from(icon.png.is_ok()),
+        custom_icon: false,
+        recycle_bin_full: None,
+        icon_shape: None,
+        icon_radius: None,
+    };
+    if let Some(link) = icon.launch {
+        shortcut.path = link.target;
+        shortcut.args = link.args.unwrap_or_default();
+        shortcut.working_dir = link.working_dir.unwrap_or_default();
+        shortcut.custom_icon = link.custom_icon && icon.png.is_ok();
+    }
+    (shortcut, icon.png)
+}
+
 pub(crate) async fn add_dropped(
     app: &AppHandle,
     paths: Vec<PathBuf>,
@@ -1705,7 +1892,7 @@ pub(crate) async fn add_dropped(
     let mut seen: HashSet<_> = siblings
         .iter()
         .filter_map(Item::shortcut)
-        .map(|s| config::target_key(&s.path))
+        .map(|s| config::target_key(&s.path, &s.args))
         .collect();
     let mut errors = Vec::new();
     let mut prepared = Vec::new();
@@ -1714,30 +1901,19 @@ pub(crate) async fn add_dropped(
             errors.push(format!("无法访问 {}", path.display()));
             continue;
         }
-        let key = config::target_key(&path.to_string_lossy());
-        if seen.contains(&key) {
+        if let Err(err) = launch::validate(&path.to_string_lossy(), "", "") {
+            errors.push(format!("{}: {err}", path.display()));
             continue;
         }
-        let draft = Draft {
-            group_id,
-            id: None,
-            expected: None,
-            name: dropped_name(&path),
-            path: path.to_string_lossy().into_owned(),
-            working_dir: String::new(),
-            args: String::new(),
-            run_as_admin: false,
-            icon_path: None,
-            icon_pixels: None,
-            icon_shape: None,
-            icon_radius: None,
-            reset_icon: false,
-            relocate: false,
-        };
-        match prepare_shortcut(app, &state, draft).await {
-            Ok((shortcut, png, _)) => {
-                prepared.push((shortcut, png));
-                seen.insert(key);
+        match state.worker.extract(path.clone()).await {
+            Ok(icon) => {
+                let (shortcut, png) = dropped_shortcut(&path, icon);
+                if seen.insert(config::target_key(&shortcut.path, &shortcut.args)) {
+                    let png = png
+                        .map_err(|err| report(app, format!("{}: {err}", shortcut.name)))
+                        .ok();
+                    prepared.push((shortcut, png));
+                }
             }
             Err(err) => errors.push(format!("{}: {err}", path.display())),
         }
@@ -1797,15 +1973,30 @@ async fn dock_menu(
     reply(handle_menu(&app, window, &state, id, position).await)
 }
 
-struct MenuGuard(AppHandle);
+struct MenuGuard {
+    app: AppHandle,
+    hold: Option<group_drawer::MenuHold>,
+}
+
+impl MenuGuard {
+    fn begin(app: AppHandle, parent: Option<Uuid>) -> Result<Option<Self>> {
+        if !app.state::<State>().interaction.begin_menu() {
+            return Ok(None);
+        }
+        let mut guard = Self { app, hold: None };
+        if let Some(parent) = parent {
+            guard.hold = Some(group_drawer::hold_menu(&guard.app, parent)?);
+        }
+        Ok(Some(guard))
+    }
+}
 
 impl Drop for MenuGuard {
     fn drop(&mut self) {
-        self.0
-            .state::<State>()
-            .interaction
-            .menu
-            .store(false, Release);
+        drop(self.hold.take());
+        let state = self.app.state::<State>();
+        state.interaction.position_dirty.store(true, Relaxed);
+        state.interaction.menu.store(false, Release);
     }
 }
 
@@ -1816,19 +2007,26 @@ async fn handle_menu(
     id: Option<Uuid>,
     position: Option<tauri::LogicalPosition<f64>>,
 ) -> Result<()> {
-    if state.interaction.menu.swap(true, Relaxed) {
-        return Ok(());
-    }
-    let pause = MenuGuard(app.clone());
     let config = state.current();
     let drawer = window.label() == "group-drawer";
-    let drawer_state = app.state::<group_drawer::Drawer>();
-    let _hold;
-    let items = if drawer {
-        let parent = id
-            .and_then(|id| config.parent(id))
-            .ok_or("快捷方式已移出分组。")?;
-        _hold = group_drawer::hold_menu(app, &drawer_state, parent)?;
+    let parent = if drawer {
+        Some(
+            id.and_then(|id| config.parent(id))
+                .ok_or("快捷方式已移出分组。")?,
+        )
+    } else {
+        None
+    };
+    // Serialize menu entry with placement ticks and native drawer hides.
+    let (send, mut receive) = channel(1);
+    let handle = app.clone();
+    app.run_on_main_thread(move || {
+        let _ = send.try_send(MenuGuard::begin(handle, parent));
+    })?;
+    let Some(pause) = receive.recv().await.ok_or("Dock 菜单已关闭。")?? else {
+        return Ok(());
+    };
+    let items = if let Some(parent) = parent {
         &config.group(parent)?.children
     } else {
         &config.items
@@ -1868,17 +2066,7 @@ async fn handle_menu(
                         .begin_menu(hwnd)?;
                     unsafe { SetCursor(Some(LoadCursorW(None, IDC_ARROW)?)) };
                 }
-                if !unsafe { SetForegroundWindow(hwnd) }.as_bool() {
-                    return Err("无法将 Dock 窗口切换到前台。".into());
-                }
-                let popup = match position {
-                    Some(point) => window.popup_menu_at(&menu, point),
-                    None => window.popup_menu(&menu),
-                };
-                let posted = unsafe { PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0)) };
-                popup?;
-                posted?;
-                Ok(())
+                menu_owner::show(hwnd, &menu, position)
             })();
             drop(pause);
             let restored = (|| -> Result<()> {
@@ -1957,7 +2145,7 @@ async fn menu_action(app: &AppHandle, action: Action) -> Result<()> {
             let shortcut = state.current().shortcut(id)?.clone();
             tauri::async_runtime::spawn_blocking(move || match action {
                 Action::Open(_) => launch::launch(&shortcut),
-                Action::Location(_) => launch::open_target_location(&shortcut),
+                Action::Location(_) => launch::open_target_location(&shortcut.path),
                 _ => launch::launch_item_as_admin(&shortcut),
             })
             .await??;
@@ -2006,9 +2194,9 @@ async fn remove_dragged_item(
     id: Uuid,
     group_id: Option<Uuid>,
     token: Uuid,
-) -> Reply<()> {
+) -> Reply<Option<u64>> {
     let Some(removal) = crate::drag_session::take_removal(&app, token, id, group_id) else {
-        return Ok(());
+        return Ok(None);
     };
     let result = if window.label() == "group-drawer" && group_id.is_none()
         || window.label() == "dock" && group_id.is_some()
@@ -2017,8 +2205,15 @@ async fn remove_dragged_item(
     } else {
         delete_item(&app, &state, id, Some((group_id, removal))).await
     };
-    reply(removal.complete(&app, matches!(result, Ok(true))))?;
-    reply(result.map(|_| ()))
+    reply(removal.complete(&app, matches!(result, Ok(Some(_)))))?;
+    reply(result)
+}
+
+fn check_group_deletion(config: &Config, id: Uuid, confirmed: &config::Group) -> Result<()> {
+    if config.group(id)? != confirmed {
+        return Err("分组已更改，请重新确认移除。".into());
+    }
+    Ok(())
 }
 
 // A drag is scoped to its original parent. Check the saved configuration under the write lock.
@@ -2027,16 +2222,24 @@ async fn delete_item(
     state: &State,
     id: Uuid,
     drag: Option<(Option<Uuid>, crate::drag_session::Removal)>,
-) -> Result<bool> {
-    let _guard = state.changes.lock().await;
+) -> Result<Option<u64>> {
+    let mut _guard = state.changes.lock().await;
     let mut config = Config::read_saved(&state.dir)?;
-    if let Some((parent, _)) = drag {
-        if config.parent(id) != parent || config.settings.position_locked {
-            return Ok(false);
-        }
+    let stale_drag = |config: &Config| {
+        drag.is_some_and(|(parent, _)| {
+            config.settings.position_locked
+                || match parent {
+                    Some(group) => config.parent(id) != Some(group),
+                    None => !config.items.iter().any(|item| item.id() == id),
+                }
+        })
+    };
+    if stale_drag(&config) {
+        return Ok(None);
     }
     if let Ok(group) = config.group(id) {
         if let Some(prompt) = group_delete_prompt(&group.name, group.children.len()) {
+            drop(_guard);
             if let Some((_, removal)) = drag {
                 removal.before_dialog(app).await?;
             }
@@ -2049,8 +2252,15 @@ async fn delete_item(
                 .await
                 != rfd::MessageDialogResult::Yes
             {
-                return Ok(false);
+                return Ok(None);
             }
+            _guard = state.changes.lock().await;
+            let latest = Config::read_saved(&state.dir)?;
+            if stale_drag(&latest) {
+                return Ok(None);
+            }
+            check_group_deletion(&latest, id, group)?;
+            config = latest;
         }
     }
     let shortcut = config.shortcut(id).is_ok();
@@ -2058,15 +2268,17 @@ async fn delete_item(
     config.manage_items(&[id], config::ItemAction::Delete)?;
     if shortcut {
         commit_with_icon(app, state, config, id, None)?;
-        return Ok(true);
+        return Ok(Some(
+            state.snapshot.read().expect("configuration lock").revision,
+        ));
     }
-    state.commit(app, config)?;
+    let revision = state.commit(app, config)?;
     for key in icons {
         if let Err(err) = fs::remove_file(state.icon_file(key)).or_else(ignore_missing) {
             report(app, format!("清理已移除项目的图标失败：{err}"));
         }
     }
-    Ok(true)
+    Ok(Some(revision))
 }
 
 pub fn run(startup_arguments: Option<StartupArguments>) {
@@ -2077,27 +2289,25 @@ pub fn run(startup_arguments: Option<StartupArguments>) {
             let drawer = context.webview_label() == "group-drawer";
             tauri::async_runtime::spawn_blocking(move || {
                 let state = app.state::<State>();
-                let cache_control = if request.uri().path().starts_with("/library/") {
-                    "private, max-age=3600"
-                } else {
-                    "no-store"
-                };
                 let response = tauri::http::Response::builder()
                     .header("X-Content-Type-Options", "nosniff")
                     .header(
                         "Content-Security-Policy",
                         "default-src 'none'; style-src 'unsafe-inline'; img-src data:",
-                    )
-                    .header("Cache-Control", cache_control);
-                let asset = match request.uri().path().strip_prefix("/drawer-backdrop/") {
-                    Some(token) if drawer => {
-                        group_drawer::backdrop(&app, token).map(|bmp| ("image/bmp", bmp))
-                    }
-                    Some(_) => Err("Drawer-only backdrop".into()),
-                    None => asset_response(&state, request.uri(), settings),
-                };
+                    );
+                let asset = asset_path(request.uri()).and_then(|(path, policy)| {
+                    let (mime, bytes) = match path.strip_prefix("drawer-backdrop/") {
+                        Some(token) if drawer => {
+                            group_drawer::backdrop(&app, token).map(|bmp| ("image/bmp", bmp))
+                        }
+                        Some(_) => Err("Drawer-only backdrop".into()),
+                        None => asset_response(&state, &path, settings),
+                    }?;
+                    Ok((mime, bytes, policy))
+                });
                 let response = match asset {
-                    Ok((mime, bytes)) => response
+                    Ok((mime, bytes, policy)) => response
+                        .header("Cache-Control", policy)
                         .header(
                             "Access-Control-Allow-Origin",
                             if tauri::is_dev() {
@@ -2116,7 +2326,10 @@ pub fn run(startup_arguments: Option<StartupArguments>) {
                         .body(bytes),
                     Err(err) => {
                         eprintln!("Portable asset: {err}");
-                        response.status(404).body(Vec::new())
+                        response
+                            .status(404)
+                            .header("Cache-Control", "no-store")
+                            .body(Vec::new())
                     }
                 };
                 responder.respond(response.expect("asset response"));
@@ -2127,7 +2340,6 @@ pub fn run(startup_arguments: Option<StartupArguments>) {
                 state.reveal.store(true, Relaxed);
             }
         }))
-        .plugin(tauri_plugin_autostart::Builder::new().build())
         .setup(move |app| {
             // Tauri creates the configured WebView2 windows before invoking setup.
             if let Some(arguments) = startup_arguments {
@@ -2240,6 +2452,7 @@ pub fn run(startup_arguments: Option<StartupArguments>) {
             installed_apps,
             terminal_target,
             pick_target,
+            open_target_location,
             dock_menu,
             remove_dragged_item,
             drag_dock,
@@ -2270,7 +2483,7 @@ fn initialize(app: &mut tauri::App) -> Result<()> {
     let state = app.state::<State>();
     let mut config = Config::read_saved(&state.dir)?;
     sync_settings_background(app.handle(), config.settings.settings_theme)?;
-    if let Err(err) = set_autostart(app.handle(), config.settings.autostart) {
+    if let Err(err) = set_autostart(config.settings.autostart) {
         report(app.handle(), format!("无法同步随 Windows 启动设置：{err}"));
     } else if !tauri::is_dev() {
         // Retire the matching previous entry only after syncing RayDock's entry.
@@ -2329,15 +2542,6 @@ fn initialize(app: &mut tauri::App) -> Result<()> {
     let handle = app.handle().clone();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_secs(6)).await;
-        let state = handle.state::<State>();
-        let config = state.current();
-        for item in config.all_items() {
-            if let Item::Shortcut { id, shortcut } = item {
-                if let Err(err) = restore_icon(&handle, &state, *id, shortcut).await {
-                    report(&handle, format!("无法恢复 {} 的图标：{err}", shortcut.name));
-                }
-            }
-        }
         repair_icons_in_background(handle).await;
     });
     Ok(())
@@ -2345,8 +2549,123 @@ fn initialize(app: &mut tauri::App) -> Result<()> {
 
 #[cfg(test)]
 mod drop_tests {
+    use super::*;
+
     #[test]
-    fn legacy_startup_cleanup_only_matches_the_current_portable_directory() -> Result<()> {
+    fn picker_directory_finds_nearest_existing_directory() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("target.exe");
+        fs::write(&file, [])?;
+        for path in [
+            dir.path().to_owned(),
+            file,
+            dir.path().join("missing.exe"),
+            dir.path().join("moved/subdir/target.exe"),
+        ] {
+            let input = format!("  {}  ", path.display());
+            assert_eq!(picker_directory(Some(&input)), Some(dir.path()));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn picker_directory_ignores_empty_and_non_file_targets() {
+        assert_eq!(picker_directory(None), None);
+        for target in ["", "   ", " https://example.com ", "shell:AppsFolder"] {
+            assert_eq!(picker_directory(Some(target)), None);
+        }
+    }
+
+    #[test]
+    fn missing_child_icons_are_rebuilt_only_for_the_scanned_revision() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let id = Uuid::new_v4();
+        let cache = dir.path().join(format!("{id}.png"));
+        let mut config = Config::default();
+        config.items = serde_json::from_value(serde_json::json!([{
+            "kind":"group", "children":[{"kind":"shortcut", "id":id, "name":"A",
+                "path":"cmd.exe", "args":"", "workingDir":"", "iconRevision":3, "customIcon":true}]
+        }]))?;
+        let scanned = config.shortcut(id)?.clone();
+        fs::write(&cache, b"existing")?;
+        assert!(!restore_missing_icon(&mut config, id, &scanned, &cache)?);
+        fs::remove_file(&cache)?;
+        assert!(restore_missing_icon(&mut config, id, &scanned, &cache)?);
+        assert_eq!(config.shortcut(id)?.icon_revision, 4);
+        assert!(!config.shortcut(id)?.custom_icon);
+        assert!(!restore_missing_icon(&mut config, id, &scanned, &cache)?);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_flush_blocks_settings_close_but_not_exit() {
+        assert!(close_flush(false, "settings", Err("timeout".into())).is_err());
+        for label in ["settings", "dock", "group-drawer", "settings bounds"] {
+            assert!(close_flush(true, label, Err("timeout".into())).is_ok());
+        }
+    }
+
+    #[test]
+    fn deletion_confirmation_is_scoped_to_the_original_group() -> Result<()> {
+        let mut config = Config::default();
+        let id = Uuid::new_v4();
+        config.items = serde_json::from_value(serde_json::json!([{
+            "kind":"group", "id":id, "children":[{"kind":"shortcut", "id":Uuid::new_v4(),
+                "name":"A", "path":"cmd.exe", "args":"", "workingDir":""}]
+        }]))?;
+        let original = config.group(id)?.clone();
+        config.settings.custom_css = "updated".into();
+        check_group_deletion(&config, id, &original)?;
+        if let Item::Shortcut { id, .. } = &mut config.group_mut(id)?.children[0] {
+            *id = Uuid::new_v4();
+        }
+        assert!(check_group_deletion(&config, id, &original).is_err());
+        config.items.clear();
+        assert!(check_group_deletion(&config, id, &original).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn library_policy_uses_decoded_paths_without_query_parameters() -> Result<()> {
+        for uri in ["/library/a%20b.png?d=1", "/library%2Fa%20b.png?d=2"] {
+            let uri = uri.parse()?;
+            let (path, policy) = asset_path(&uri)?;
+            assert_eq!(path, "library/a b.png");
+            assert_eq!(policy, "private, max-age=3600");
+        }
+        assert_eq!(
+            asset_path(&"/preview%2Fapp.exe?d=2".parse()?)?.1,
+            "no-store"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn previews_extract_unlocked_and_reuse_a_concurrent_cache_fill() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let assets = RwLock::new(());
+        let result = preview_png(root.path(), &assets, "app", || {
+            assert!(assets.try_write().is_ok());
+            preview_png(root.path(), &assets, "app", || Ok(vec![1]))?;
+            Ok(vec![2])
+        })?;
+        assert_eq!(result, [1]);
+        assert_eq!(preview_png(root.path(), &assets, "app", || panic!())?, [1]);
+        assert_eq!(fs::read_dir(root.path().join("cache/preview"))?.count(), 1);
+        assert!(!root.path().join("icons").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn startup_quotes_the_entire_executable_path() {
+        assert_eq!(
+            startup_command(Path::new(r"C:\Ray Dock\RayDock.exe")),
+            r#""C:\Ray Dock\RayDock.exe""#
+        );
+    }
+
+    #[test]
+    fn startup_cleanup_only_matches_the_current_portable_directory() -> Result<()> {
         let root = tempfile::tempdir()?;
         let local = root.path().join("portable release");
         let other = root.path().join("other release");
@@ -2354,6 +2673,15 @@ mod drop_tests {
         fs::create_dir(&other)?;
         let target = local.join("previous-version.exe");
         let directory = local.canonicalize()?;
+        assert!(is_sibling_startup_exe(
+            &startup_command(&local.join("RayDock.exe")),
+            &directory
+        ));
+        assert!(!is_sibling_startup_exe(
+            &startup_command(&other.join("RayDock.exe")),
+            &directory
+        ));
+        assert!(!is_sibling_startup_exe(r#""RayDock.exe""#, &directory));
         assert!(is_sibling_startup_exe(
             &format!("{} ", target.display()),
             &directory
@@ -2419,14 +2747,70 @@ mod drop_tests {
             .unwrap()
             .contains("2 个快捷方式"));
     }
-    use super::*;
+    #[test]
+    fn dropped_link_retains_custom_icon_and_launch_after_deletion() -> Result<()> {
+        use crate::icon_extract::{extract, tests::save_link};
+        let root = tempfile::tempdir()?;
+        let dir = root.path();
+        let target = dir.join("host.exe");
+        fs::write(&target, [])?;
+        let link = dir.join("Work Profile.lnk");
+        save_link(&link, &target, "--vm  2", dir, true)?;
+        let (item, png) = dropped_shortcut(&link, extract(&link)?);
+        fs::remove_file(link)?;
+        assert_eq!(item.name, "Work Profile");
+        assert_eq!(fs::canonicalize(&item.path)?, target.canonicalize()?);
+        assert_eq!(item.args, "--vm  2");
+        assert_eq!(fs::canonicalize(&item.working_dir)?, dir.canonicalize()?);
+        launch::validate(&item.path, &item.working_dir, &item.args)?;
+        assert!(item.custom_icon);
+        assert_eq!(item.icon_revision, 1);
+        let ico = Path::new(env!("CARGO_MANIFEST_DIR")).join("icons/icon.ico");
+        assert_eq!(png?, extract(&ico)?.png?);
+        Ok(())
+    }
+
+    #[test]
+    fn dropped_folder_link_survives_deletion_without_a_custom_icon() -> Result<()> {
+        use crate::icon_extract::{extract, tests::save_link};
+        let root = tempfile::tempdir()?;
+        let dir = root.path();
+        let target = dir.join("Documents");
+        fs::create_dir(&target)?;
+        let link = dir.join("My Files.lnk");
+        save_link(&link, &target, "", dir, false)?;
+        let (item, png) = dropped_shortcut(&link, extract(&link)?);
+        fs::remove_file(link)?;
+        assert_eq!(item.name, "My Files");
+        assert_eq!(fs::canonicalize(&item.path)?, target.canonicalize()?);
+        launch::validate(&item.path, &item.working_dir, &item.args)?;
+        assert!(png.is_ok());
+        assert!(!item.custom_icon);
+        Ok(())
+    }
+
+    #[test]
+    fn unresolved_drop_keeps_link_without_forwarding_arguments() -> Result<()> {
+        use crate::icon_extract::{extract, tests::save_link};
+        let root = tempfile::tempdir()?;
+        let dir = root.path();
+        let link = dir.join("Missing.lnk");
+        save_link(&link, &dir.join("missing.exe"), "--vm 2", dir, true)?;
+        let (item, png) = dropped_shortcut(&link, extract(&link)?);
+        assert_eq!(item.name, "Missing");
+        assert_eq!(Path::new(&item.path), link);
+        assert!(item.args.is_empty() && item.working_dir.is_empty());
+        assert!(png.is_ok());
+        Ok(())
+    }
 
     #[test]
     fn duplicate_drop_paths_share_one_key_across_batches() {
-        let mut seen = HashSet::from([config::target_key(r"C:\Tools\FineReader.exe")]);
-        assert!(!seen.insert(config::target_key("c:/tools/FINEREADER.EXE")));
-        assert!(seen.insert(config::target_key(r"C:\Other\FineReader.exe")));
-        assert!(!seen.insert(config::target_key(r"c:\other\FineReader.exe")));
+        let mut seen = HashSet::from([config::target_key(r"C:\Tools\FineReader.exe", "")]);
+        assert!(!seen.insert(config::target_key("c:/tools/FINEREADER.EXE", "")));
+        assert!(seen.insert(config::target_key(r"C:\Other\FineReader.exe", "")));
+        assert!(!seen.insert(config::target_key(r"c:\other\FineReader.exe", "")));
+        assert!(seen.insert(config::target_key(r"C:\Other\FineReader.exe", "--vm 1")));
     }
 
     #[test]
@@ -2472,6 +2856,19 @@ mod drop_tests {
         );
         Ok(())
     }
+    #[test]
+    fn menu_excludes_shelf_moves_duplicate_menus_and_hover() {
+        let interaction = Interaction::default();
+        interaction.moving.store(true, Release);
+        assert!(!interaction.begin_menu());
+        interaction.moving.store(false, Release);
+        assert!(interaction.begin_menu());
+        assert!(!interaction.begin_menu());
+        assert!(!interaction.allows_drawer_hover(false));
+        interaction.menu.store(false, Release);
+        assert!(interaction.allows_drawer_hover(false));
+    }
+
     #[test]
     fn spring_open_requires_a_file_drag_and_yields_to_other_dock_interactions() {
         let interaction = Interaction::default();

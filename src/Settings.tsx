@@ -1,6 +1,6 @@
-import { customCssLimit } from "./customCss";
+import { customCssLimit, scopeCustomCss } from "./customCss";
 import { ShapedIcon } from "./ShapedIcon";
-import { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { SettingsWrites } from "./settingsWrites";
@@ -32,6 +32,8 @@ const cssEncoder = new TextEncoder();
 
 function CustomCssEditor({ value, update }: { value: string; update: PageProps["update"] }) {
   const [overflow, setOverflow] = useState(false);
+  useEffect(() => setOverflow(false), [value]);
+  const invalid = useMemo(() => Boolean(value.trim() && !scopeCustomCss(value)), [value]);
   const size = cssEncoder.encode(value).length;
 
   function accept(customCss: string, debounce = false) {
@@ -45,7 +47,7 @@ function CustomCssEditor({ value, update }: { value: string; update: PageProps["
     <summary>
       <Glyph name="chevronRight" />
       <strong>高级自定义 CSS</strong>
-      {value.trim() && <span className="custom-css-enabled">已启用</span>}
+      {value.trim() && !invalid && <span className="custom-css-enabled">已启用</span>}
     </summary>
     <div className="custom-css-body">
       <p>仅作用于 Dock 悬浮栏外观，不影响设置窗口，实时生效。</p>
@@ -55,7 +57,7 @@ function CustomCssEditor({ value, update }: { value: string; update: PageProps["
         <li><code>.dock-tooltip</code> 提示</li>
         <li><code>.separator-line</code> 分隔线</li>
       </ul>
-      <textarea aria-label="自定义 CSS" aria-describedby="custom-css-size" aria-invalid={overflow}
+      <textarea aria-label="自定义 CSS" aria-describedby="custom-css-size" aria-invalid={overflow || invalid}
         rows={8} spellCheck={false} value={value} onChange={event => accept(event.target.value, true)}
         onKeyDown={event => {
           if (event.key !== "Tab" || event.shiftKey || event.ctrlKey || event.altKey || event.metaKey) return;
@@ -66,8 +68,8 @@ function CustomCssEditor({ value, update }: { value: string; update: PageProps["
             field.setRangeText("  ", start, end, "end");
           }
         }} />
-      <p id="custom-css-size" className="custom-css-size" role={overflow ? "alert" : undefined}>
-        {overflow ? "本次输入超过 64 KB，请缩短后重试。" : size.toLocaleString() + " / 65,536 字节"}
+      <p id="custom-css-size" className="custom-css-size" role={overflow || invalid ? "alert" : undefined}>
+        {overflow ? "本次输入超过 64 KB，请缩短后重试。" : invalid ? "无法解析 CSS，样式未生效。" : size.toLocaleString() + " / 65,536 字节"}
       </p>
       <div className="custom-css-actions">
         {cssExamples.map(([label, css]) => <button key={label} type="button" className="secondary"
@@ -178,11 +180,11 @@ function Behavior({ value, update, report, backup }: PageProps & { report: Repor
   return <>
     <Panel title="停靠与显示">
       <div className="ios-row"><SquircleIcon name="edge" /><span className="row-title">屏幕边缘</span>
-        <IosSegmented label="屏幕边缘" value={value.edge} options={edgeOptions} onChange={edge => update({ edge })} />
+        <IosSegmented label="屏幕边缘" value={value.edge} options={edgeOptions} onChange={edge => update({ edge, customPos: null })} />
       </div>
-      <IosSliderRow icon="edgeOffset" label="边缘距离" value={value.edgeOffset} min={0} max={30} step={0.5} unit="%" onChange={edgeOffset => update({ edgeOffset })} />
+      <IosSliderRow icon="edgeOffset" label="边缘距离" value={value.edgeOffset} min={0} max={30} step={0.5} unit="%" onChange={edgeOffset => update({ edgeOffset, customPos: null }, true)} />
       <div className="ios-row"><SquircleIcon name="monitor" /><span className="row-title">显示器</span>
-        <IosSelect ariaLabel="显示器" value={value.monitor ?? ""} onChange={monitor => update({ monitor: monitor || null })}
+        <IosSelect ariaLabel="显示器" value={value.monitor ?? ""} onChange={monitor => update({ monitor: monitor || null, customPos: null })}
           options={[
             { value: "", label: "主显示器" },
             ...monitors.map(monitor => ({
@@ -298,9 +300,9 @@ export function Settings({ snapshot: observed, report, message }: { snapshot: Sn
   const current = snapshot.config.settings;
   useEffect(() => setPendingIcon(undefined), [current.libraryPath]);
 
-  const flush = useCallback(() => {
+  const flush = useCallback((importing = false) => {
     commitFocusedInput();
-    return Promise.all([writes.flush(), editorFlush.current?.()]).then(() => undefined);
+    return Promise.all([importing ? writes.prepareImport() : writes.flush(), editorFlush.current?.()]).then(() => undefined);
   }, [writes]);
 
   useLayoutEffect(() => {
@@ -344,7 +346,7 @@ export function Settings({ snapshot: observed, report, message }: { snapshot: Sn
   function runBackup(action: BackupAction) {
     setBackupBusy(true);
     setBackupStatus("");
-    const task = flush().then(() => ordered(async () => {
+    const task = flush(action === "import").then(() => ordered(async () => {
       const result = action === "export" ? await send<BackupSummary | null>("export_backup")
         : await send<RestoreResult | null>("import_backup").then(restored => {
           if (restored) accept(restored.snapshot);
@@ -380,7 +382,7 @@ export function Settings({ snapshot: observed, report, message }: { snapshot: Sn
     media.addEventListener("change", resolve);
     return () => media.removeEventListener("change", resolve);
   }, [value.settingsTheme]);
-  return <div className="settings-shell">
+  return <div className="settings-shell" inert={backupBusy}>
     <aside className="sidebar">
       <div className="brand" data-tauri-drag-region><span><Glyph name="layers" /></span><div><strong>RayDock</strong><small>v{version}</small></div></div>
       <nav aria-label="设置页面" style={{ "--index": links.findIndex(link => link.id === tab) } as CSSProperties}>
@@ -405,27 +407,25 @@ export function Settings({ snapshot: observed, report, message }: { snapshot: Sn
           <WindowControls report={report} />
         </header>
         {message && <div className="settings-error" role="alert">{message}</div>}
+        {tab === "library" && pendingIcon && <div className="assign-icon">
+          <img src={imageSource(pendingIcon.path)} alt="" />
+          <div className="field">将所选图标应用到
+            <IosSelect key={pendingIcon.path} autoOpen value="" ariaLabel="将所选图标应用到" placeholder="请选择快捷方式…"
+              onChange={assign} options={[
+                { value: "new", label: "新建快捷方式", icon: <Glyph name="plus" /> },
+                ...snapshot.config.items.filter(item => item.kind === "shortcut").map(item => {
+                  const src = iconSource(item);
+                  return { value: item.id, label: item.name, icon: src ? <ShapedIcon iconSize={current.iconSize} src={src} shape={item.iconShape ?? current.iconShape} radius={item.iconRadius ?? current.iconRadius} /> : <Glyph name="box" /> };
+                }),
+              ]} />
+          </div>
+          <button className="text-button" aria-label="取消图标选择" onClick={() => setPendingIcon(undefined)}><Glyph name="close" /></button>
+        </div>}
         <OverlayScrollbar key={tab}>
-            {tab === "appearance" ? <Appearance value={value} update={update} fonts={snapshot.customFonts} fontBusy={fontBusy} manageFont={manageFont} />
-                : tab === "behavior" ? <Behavior value={value} update={update} report={report}
-                    backup={<BackupPanel busy={backupBusy} status={backupStatus} run={runBackup} />} />
-                  : <>
-                    {pendingIcon && <div className="assign-icon">
-                      <img src={imageSource(pendingIcon.path)} alt="" />
-                      <div className="field">将所选图标应用到
-                        <IosSelect key={pendingIcon.path} autoOpen value="" ariaLabel="将所选图标应用到" placeholder="请选择快捷方式…"
-                          onChange={assign} options={[
-                            { value: "new", label: "新建快捷方式", icon: <Glyph name="plus" /> },
-                            ...snapshot.config.items.filter(item => item.kind === "shortcut").map(item => {
-                              const src = iconSource(item);
-                              return { value: item.id, label: item.name, icon: src ? <ShapedIcon iconSize={current.iconSize} src={src} shape={item.iconShape ?? current.iconShape} radius={item.iconRadius ?? current.iconRadius} /> : <Glyph name="box" /> };
-                            }),
-                          ]} />
-                      </div>
-                      <button className="text-button" aria-label="取消图标选择" onClick={() => setPendingIcon(undefined)}><Glyph name="close" /></button>
-                    </div>}
-                    <LibraryPage selected={pendingIcon?.path} directory={current.libraryPath} update={update} report={report} onPick={path => setPendingIcon({ path })} />
-                  </>}
+          {tab === "appearance" ? <Appearance value={value} update={update} fonts={snapshot.customFonts} fontBusy={fontBusy} manageFont={manageFont} />
+            : tab === "behavior" ? <Behavior value={value} update={update} report={report}
+              backup={<BackupPanel busy={backupBusy} status={backupStatus} run={runBackup} />} />
+              : <LibraryPage selected={pendingIcon?.path} directory={current.libraryPath} update={update} report={report} onPick={path => setPendingIcon({ path })} />}
         </OverlayScrollbar>
       </>}
     </div>

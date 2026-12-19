@@ -1,6 +1,6 @@
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { createContext, useEffect, useState } from "react";
+import { createContext, useEffect, useEffectEvent, useState } from "react";
 
 export const shelfShapes = [
   ["perspective", "3D 透视台面"], ["capsule", "平面胶囊"], ["none", "无底座"],
@@ -62,6 +62,16 @@ export type Settings = {
   appScanDirs: string[];
 };
 
+export type LocalApp = {
+  name: string;
+  target: string;
+  args?: string;
+  workingDir?: string;
+  iconSource?: string;
+  subtitle?: string;
+  aliases?: string;
+};
+
 export type Shortcut = {
   kind: "shortcut";
   id: string;
@@ -109,17 +119,19 @@ export function errorText(error: unknown): string {
 }
 
 export function useEvent<T>(name: string, onEvent: (payload: T) => void, report: Report) {
+  const dispatch = useEffectEvent(onEvent);
+  const failed = useEffectEvent((error: unknown) => report(errorText(error)));
   useEffect(() => {
     let live = true;
     const unlisten = listen<T>(name, ({ payload }) => {
-      if (live) onEvent(payload);
+      if (live) dispatch(payload);
     });
-    unlisten.catch(error => report(errorText(error)));
+    unlisten.catch(failed);
     return () => {
       live = false;
       void unlisten.then(stop => stop(), () => undefined);
     };
-  }, [name, onEvent, report]);
+  }, [name]);
 }
 
 export function useCommandState<T>(command: string, event: string, report: Report) {

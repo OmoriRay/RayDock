@@ -20,6 +20,7 @@ fn main() {
         "installed_apps",
         "terminal_target",
         "pick_target",
+        "open_target_location",
         "dock_menu",
         "remove_dragged_item",
         "drag_dock",

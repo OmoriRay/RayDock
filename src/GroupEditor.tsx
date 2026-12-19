@@ -15,27 +15,35 @@ export function GroupEditor({ group, settings, accept, report, flushRef, pickApp
   const [library, setLibrary] = useState(false);
   const [picked, setPicked] = useState<string>();
   const pending = useRef(Promise.resolve());
-  const dirty = useRef<string>(undefined);
+  const dirty = useRef<{ value: string; queued?: boolean }>(undefined);
+  const iconRequest = useRef(0);
   function edit(patch: Record<string, unknown>, image?: string) {
-    const write = trackWrite(iconPixels(image).then(pixels =>
-      send<Snapshot>("edit_group", { id: group.id, edit: { ...patch, pixels } })).then(accept));
-    void write.catch(e => report(errorText(e)));
+    const request = patch.kind === "icon" ? ++iconRequest.current : undefined;
+    const superseded = () => request !== undefined && request !== iconRequest.current;
+    const write = trackWrite(pending.current.catch(() => undefined).then(async () => {
+      if (superseded()) return;
+      const pixels = await iconPixels(image);
+      if (superseded()) return;
+      accept(await send<Snapshot>("edit_group", { id: group.id, edit: { ...patch, pixels } }));
+    }));
+    pending.current = write;
+    void write.catch(error => {
+      if (pending.current === write) pending.current = Promise.resolve();
+      report(errorText(error));
+    });
     return write;
   }
   function flush() {
     const name = dirty.current;
-    if (name === undefined) return pending.current;
-    dirty.current = undefined;
-    const done: Promise<void> = pending.current.catch(() => undefined)
-      .then(() => edit({ kind: "name", value: name }))
-      .then(() => {
-        if (dirty.current === undefined && pending.current === done) setDraft(undefined);
-      }, error => {
-        if (dirty.current === undefined && pending.current === done) dirty.current = name;
-        throw error;
-      });
-    pending.current = done;
-    return done;
+    if (!name || name.queued) return pending.current;
+    name.queued = true;
+    const write = edit({ kind: "name", value: name.value });
+    void write.then(() => {
+      if (dirty.current !== name) return;
+      dirty.current = undefined;
+      setDraft(undefined);
+    }, () => { name.queued = false; });
+    return write;
   }
   useLayoutEffect(() => {
     flushRef.current = flush;
@@ -43,7 +51,7 @@ export function GroupEditor({ group, settings, accept, report, flushRef, pickApp
   });
   useLayoutEffect(() => {
     if (draft === undefined || !draft.trim()) return;
-    const timer = window.setTimeout(() => void flush().catch(e => report(errorText(e))), 450);
+    const timer = window.setTimeout(() => void flush(), 450);
     return () => clearTimeout(timer);
   }, [draft]);
   return <Panel title="分组信息"><div className="editor-form">
@@ -55,8 +63,8 @@ export function GroupEditor({ group, settings, accept, report, flushRef, pickApp
       setPicked(path); void edit({ kind: "icon", path }, path);
     }} />}
     <label className="field">分组名称<input value={draft ?? group.name} onChange={e => {
-      dirty.current = e.target.value; setDraft(e.target.value);
-    }} onBlur={() => void flush().catch(e => report(errorText(e)))} /></label>
+      dirty.current = { value: e.target.value }; setDraft(e.target.value);
+    }} onBlur={() => void flush()} /></label>
     <div className="ios-row"><span className="row-title">图标形状</span>
       <IosSelect ariaLabel="分组图标形状" value={group.iconShape ?? "global"}
         options={[{value:"global",label:"跟随全局"},{value:"default",label:"默认"},{value:"rounded",label:"圆角矩形"},{value:"circle",label:"圆形"}]}

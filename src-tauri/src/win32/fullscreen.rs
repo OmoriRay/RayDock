@@ -3,8 +3,8 @@ use windows::Win32::{
     Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS},
     UI::WindowsAndMessaging::{
         EnumWindows, GetClassNameW, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
-        IsIconic, IsWindowVisible, IsZoomed, GWL_EXSTYLE, GWL_STYLE, WS_CAPTION, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW,
+        IsIconic, IsWindowVisible, IsZoomed, GWL_EXSTYLE, GWL_STYLE, WS_CAPTION, WS_EX_LAYERED,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
     },
 };
 
@@ -44,6 +44,27 @@ pub fn classify(hwnd: HWND, dock: HWND) -> Foreground {
     if hwnd == dock {
         return Foreground::Dock;
     }
+    if !visible(hwnd) {
+        return Foreground::Transition;
+    }
+    classify_visible(hwnd)
+}
+
+fn click_through(extended: isize) -> bool {
+    let mask = (WS_EX_LAYERED | WS_EX_TRANSPARENT).0 as isize;
+    extended & mask == mask
+}
+
+fn visible(hwnd: HWND) -> bool {
+    unsafe {
+        !hwnd.is_invalid()
+            && IsWindowVisible(hwnd).as_bool()
+            && !IsIconic(hwnd).as_bool()
+            && !click_through(GetWindowLongPtrW(hwnd, GWL_EXSTYLE))
+    }
+}
+
+fn classify_visible(hwnd: HWND) -> Foreground {
     let class = window_class(hwnd);
     if desktop(&class) {
         return Foreground::Desktop;
@@ -61,10 +82,13 @@ fn desktop(class: &str) -> bool {
 pub fn visible_apps(dock: HWND) -> windows::core::Result<Vec<(HWND, RECT)>> {
     unsafe extern "system" fn visit(hwnd: HWND, data: LPARAM) -> windows::core::BOOL {
         let (dock, own_pid, apps) = &mut *(data.0 as *mut (HWND, u32, Vec<(HWND, RECT)>));
+        if hwnd == *dock || !visible(hwnd) {
+            return true.into();
+        }
         let mut pid = 0;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
         if pid != *own_pid {
-            if let Foreground::App(bounds) = classify(hwnd, *dock) {
+            if let Foreground::App(bounds) = classify_visible(hwnd) {
                 apps.push((hwnd, bounds));
             }
         }
@@ -89,9 +113,6 @@ pub fn top_app(apps: &[(HWND, RECT)], dock_on_monitor: RECT) -> Option<(HWND, RE
 fn visible_bounds(window: HWND) -> Option<RECT> {
     let mut rect = RECT::default();
     unsafe {
-        if window.is_invalid() || IsIconic(window).as_bool() || !IsWindowVisible(window).as_bool() {
-            return None;
-        }
         let mut cloaked = 0u32;
         if DwmGetWindowAttribute(
             window,
@@ -136,6 +157,16 @@ fn covers(rect: RECT, monitor: RECT) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_layered_click_through_overlays_are_excluded() {
+        let both = WS_EX_LAYERED | WS_EX_TRANSPARENT;
+        assert!(click_through(both.0 as isize));
+        assert!(click_through((both | WS_EX_TOOLWINDOW).0 as isize));
+        for style in [WS_EX_LAYERED, WS_EX_TRANSPARENT, WS_EX_NOACTIVATE] {
+            assert!(!click_through(style.0 as isize));
+        }
+    }
 
     #[test]
     fn recognizes_transient_shell_classes_without_matching_desktop_or_apps() {

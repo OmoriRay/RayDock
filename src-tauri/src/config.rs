@@ -210,7 +210,9 @@ impl SettingsUpdate {
     fn apply(self, current: &Settings) -> Result<Settings> {
         let settings = match self {
             Self::Patch { patch } => {
-                let reposition = patch.contains_key("edgeOffset");
+                let reposition = ["edgeOffset", "edge", "monitor"]
+                    .iter()
+                    .any(|key| patch.contains_key(*key));
                 let mut fields = serde_json::to_value(current)?;
                 let fields_map = fields.as_object_mut().expect("settings object");
                 if patch.contains_key("skin") {
@@ -359,7 +361,7 @@ pub struct Shortcut {
     pub icon_radius: Option<u16>,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Item {
     Shortcut {
@@ -378,7 +380,7 @@ pub enum Item {
     },
 }
 
-#[derive(Clone, Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Group {
     #[serde(default)]
@@ -520,7 +522,20 @@ impl Config {
         };
         if let Some(bytes) = bytes {
             match Self::parse(&bytes) {
-                Ok(config) => return Ok(config),
+                Ok(config) => {
+                    // Serde assigns UUIDs to legacy groups. Persist them before any disk reread.
+                    if config
+                        .items
+                        .iter()
+                        .any(|item| matches!(item, Item::Group { .. }))
+                        && serde_json::from_slice::<Value>(&bytes)?["items"]
+                            .as_array()
+                            .is_some_and(|items| items.iter().any(|item| item.get("id").is_none()))
+                    {
+                        config.save(dir)?;
+                    }
+                    return Ok(config);
+                }
                 Err(err) => {
                     atomic_write(&dir.join("config.json.bak"), |file| {
                         io::Write::write_all(file, &bytes)?;
@@ -537,11 +552,20 @@ impl Config {
 
     fn parse(bytes: &[u8]) -> Result<Self> {
         let config: Self = serde_json::from_slice(bytes)?;
-        if config.schema_version != 1 {
-            return Err(format!("不支持配置文件版本 {}。", config.schema_version).into());
-        }
-        config.settings.validate()?;
+        config.validate()?;
         Ok(config)
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.schema_version != 1 {
+            return Err(format!("不支持配置文件版本 {}。", self.schema_version).into());
+        }
+        self.settings.validate()?;
+        let mut ids = std::collections::HashSet::new();
+        if self.all_items().any(|item| !ids.insert(item.id())) {
+            return Err("配置包含重复的项目 ID。".into());
+        }
+        Ok(())
     }
 
     // Portable settings can also be edited on disk while the app is running.
@@ -556,6 +580,7 @@ impl Config {
     }
 
     pub fn save(&self, dir: &Path) -> Result<()> {
+        self.validate()?;
         atomic_write(&dir.join("config.json"), |file| {
             serde_json::to_writer_pretty(file, self)?;
             Ok(())
@@ -675,11 +700,11 @@ impl Config {
         shortcut: Shortcut,
     ) -> Result<bool> {
         let siblings = self.siblings(group)?;
-        let key = target_key(&shortcut.path);
+        let key = target_key(&shortcut.path, &shortcut.args);
         if siblings
             .iter()
             .filter_map(Item::shortcut)
-            .any(|s| target_key(&s.path) == key)
+            .any(|s| target_key(&s.path, &s.args) == key)
         {
             return Ok(false);
         }
@@ -830,8 +855,11 @@ impl Config {
     }
 }
 
-pub fn target_key(path: &str) -> String {
-    path.trim().replace('/', "\\").to_lowercase()
+pub fn target_key(path: &str, args: &str) -> (String, String) {
+    (
+        path.trim().replace('/', "\\").to_lowercase(),
+        args.split_whitespace().collect::<Vec<_>>().join(" "),
+    )
 }
 
 pub fn data_dir() -> Result<PathBuf> {
@@ -981,6 +1009,26 @@ mod tests {
         }
         let alias: Settings = serde_json::from_value(json!({"ui_font":"mono"}))?;
         assert_eq!(alias.ui_font, UiFont::Mono);
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_dock_placement_clears_only_the_dragged_position() -> Result<()> {
+        let current: Settings = serde_json::from_value(json!({"customPos":{"x":10,"y":20}}))?;
+        for patch in [
+            json!({"edge":"top"}),
+            json!({"monitor":"DISPLAY2"}),
+            json!({"monitor":null}),
+        ] {
+            let update = serde_json::from_value(json!({"kind":"patch","patch":patch}))?;
+            assert!(SettingsUpdate::apply(update, &current)?
+                .custom_pos
+                .is_none());
+        }
+        let update = serde_json::from_value(json!({"kind":"patch","patch":{"gap":8}}))?;
+        assert!(SettingsUpdate::apply(update, &current)?
+            .custom_pos
+            .is_some());
         Ok(())
     }
 
@@ -1454,6 +1502,40 @@ mod tests {
             .map(Item::id)
             .eq(reordered));
         assert_eq!(cfg.items.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_group_ids_are_saved_once_before_disk_rereads() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let file = data.path().join("config.json");
+        fs::write(
+            &file,
+            br#"{"schemaVersion":1,"settings":{},"items":[{"kind":"group"},{"kind":"group"}]}"#,
+        )?;
+        let config = Config::load(data.path())?;
+        assert_ne!(config.items[0].id(), config.items[1].id());
+        assert!(config.items == Config::read_saved(data.path())?.items);
+        assert!(config.items == Config::load(data.path())?.items);
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_uuids_are_rejected_across_the_whole_tree() -> Result<()> {
+        let id = Uuid::new_v4();
+        let shortcut =
+            json!({"kind":"shortcut","id":id,"name":"A","path":"a.exe","workingDir":"","args":""});
+        let group = || json!({"kind":"group","id":Uuid::new_v4(),"children":[shortcut]});
+        for items in [
+            json!([shortcut, {"kind":"separator","id":id}]),
+            json!([shortcut, group()]),
+            json!([group(), group()]),
+            json!([{"kind":"group","id":id,"children":[shortcut]}]),
+        ] {
+            let bytes =
+                serde_json::to_vec(&json!({"schemaVersion":1, "settings":{}, "items":items}))?;
+            assert!(Config::parse(&bytes).is_err());
+        }
         Ok(())
     }
 

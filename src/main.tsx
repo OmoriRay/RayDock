@@ -35,15 +35,16 @@ if (drawerWindow) {
 }
 
 function App() {
-  const [message, setMessage] = useState("");
-  const report = useCallback((text: string) => setMessage(text), []);
+  const [notice, setNotice] = useState<{ text: string } | null>(null);
+  const message = notice?.text ?? "";
+  const report = useCallback((text: string) => setNotice(text ? { text } : null), []);
   useEvent("dock-error", report, report);
   const snapshot = useCommandState<Snapshot>("snapshot", "dock-config", report);
   useEffect(() => {
-    if (!message) return;
-    const timer = setTimeout(() => setMessage(""), 6500);
+    if (!notice) return;
+    const timer = setTimeout(() => setNotice(null), settingsWindow || drawerWindow || ghostWindow ? 6500 : 3500);
     return () => clearTimeout(timer);
-  }, [message]);
+  }, [notice]);
 
   const font = snapshot?.config.settings.uiFont ?? "modern";
   const active = font === "custom"
@@ -81,5 +82,5 @@ function App() {
 }
 
 const root = createRoot(document.getElementById("root")!);
-void (drawerWindow || ghostWindow ? Promise.resolve() : registerWindowFlush()).then(() => root.render(<App />),
+void (ghostWindow ? Promise.resolve() : registerWindowFlush()).then(() => root.render(<App />),
   error => root.render(<div role="alert">{String(error)}</div>));

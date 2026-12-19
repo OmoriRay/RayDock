@@ -229,30 +229,38 @@ impl Transition {
         self.closing = closing;
         true
     }
+    fn can_invalidate(&self) -> bool {
+        !self.menu_open
+    }
+
     fn can_hide(&self, token: u64) -> bool {
-        self.generation == token && self.closing.is_some()
+        self.can_invalidate() && self.generation == token && self.closing.is_some()
     }
 }
 
-pub struct MenuHold<'a>(&'a Drawer, u64);
-impl Drop for MenuHold<'_> {
+pub struct MenuHold(AppHandle, u64);
+impl Drop for MenuHold {
     fn drop(&mut self) {
-        if let Some(s) = self
-            .0
-            .session
-            .lock()
-            .expect("drawer session")
-            .as_mut()
-            .filter(|s| s.group_token == self.1)
-        {
-            s.transition.menu_open = false;
-            s.grace.outside_since = None;
-            s.outside_press = false;
+        let drawer = self.0.state::<Drawer>();
+        let mut guard = drawer.session.lock().expect("drawer session");
+        let Some(s) = guard.as_mut().filter(|s| s.group_token == self.1) else {
+            return;
+        };
+        s.transition.menu_open = false;
+        s.grace.outside_since = None;
+        s.outside_press = false;
+        // Explicit dismissal or removal may have arrived while tracking.
+        if s.transition.closing.is_some() {
+            drop(guard);
+            if let Err(err) = emit_view(&self.0) {
+                crate::app::report(&self.0, err.to_string());
+            }
         }
     }
 }
 
-pub fn hold_menu<'a>(app: &AppHandle, drawer: &'a Drawer, group: Uuid) -> Result<MenuHold<'a>> {
+pub fn hold_menu(app: &AppHandle, group: Uuid) -> Result<MenuHold> {
+    let drawer = app.state::<Drawer>();
     let mut guard = drawer.session.lock().expect("drawer session");
     let s = guard
         .as_mut()
@@ -266,7 +274,7 @@ pub fn hold_menu<'a>(app: &AppHandle, drawer: &'a Drawer, group: Uuid) -> Result
         .ok_or("分组抽屉已关闭。")?;
     let changed = s.transition.change(&drawer.sequence, None);
     s.transition.menu_open = true;
-    let hold = MenuHold(drawer, s.group_token);
+    let hold = MenuHold(app.clone(), s.group_token);
     drop(guard);
     if changed {
         emit_view(app)?;
@@ -325,9 +333,7 @@ fn window(app: &AppHandle) -> Result<WebviewWindow> {
 
 fn focus_drawer(app: &AppHandle) -> Result<()> {
     let drawer = window(app)?;
-    if !unsafe { SetForegroundWindow(HWND(drawer.hwnd()?.0)) }.as_bool() {
-        return Err("无法将分组抽屉切换到前台。".into());
-    }
+    let _ = unsafe { SetForegroundWindow(HWND(drawer.hwnd()?.0)) };
     drawer.as_ref().set_focus()?;
     Ok(())
 }
@@ -339,7 +345,7 @@ pub fn drop_card(app: &AppHandle) -> Option<(Uuid, Rect)> {
         .expect("drawer session")
         .as_ref()
         .filter(|s| s.glass.shown && s.transition.closing.is_none())
-        .map(|s| (s.id, s.layout.card))
+        .map(|s| (s.id, s.drop_bounds(Instant::now())))
 }
 
 pub fn active(app: &AppHandle) -> Option<Uuid> {
@@ -368,7 +374,7 @@ impl Session {
             generation: self.transition.generation,
             opening: self.glass.opening,
             edge: self.edge,
-            closing: self.transition.closing.is_some(),
+            closing: self.transition.closing.is_some() && !self.transition.menu_open,
             width: self.layout.card.width / self.layout.scale,
             height: self.layout.card.height / self.layout.scale,
             arrow_offset: self.layout.arrow_offset,
@@ -509,7 +515,17 @@ fn hide(app: &AppHandle) -> Result<()> {
 pub fn update_dock(app: &AppHandle, geometry: Option<DockGeometry>) -> Result<()> {
     let drawer = app.state::<Drawer>();
     if *drawer.dock.lock().expect("dock geometry") != geometry {
-        if active(app).is_some() {
+        let session = drawer.session.lock().expect("drawer session");
+        if session
+            .as_ref()
+            .is_some_and(|s| !s.transition.can_invalidate())
+        {
+            // Keep the old geometry so the next placement tick retries invalidation.
+            return Ok(());
+        }
+        let open = session.is_some();
+        drop(session);
+        if open {
             hide(app)?;
         }
         *drawer.dock.lock().expect("dock geometry") = geometry;
@@ -742,10 +758,14 @@ impl Session {
         true
     }
 
-    fn hit_bounds(&self, now: Instant) -> Rect {
+    fn drop_bounds(&self, now: Instant) -> Rect {
         self.morph
             .filter(|m| now < m.until)
-            .map_or_else(|| self.layout.card.union(self.layout.bridge), |m| m.rect)
+            .map_or(self.layout.card, |m| m.rect)
+    }
+
+    fn hit_bounds(&self, now: Instant) -> Rect {
+        self.drop_bounds(now).union(self.layout.bridge)
     }
 
     fn switch_bounds(&self, layout: &Layout, now: Instant) -> Option<MorphBounds> {
@@ -885,6 +905,9 @@ fn toggle(
 ) -> Result<()> {
     let state = app.state::<Drawer>();
     let dock_state = app.state::<State>();
+    if dock_state.interaction.menu.load(Ordering::Acquire) {
+        return Ok(());
+    }
     // Both hover gestures share the non-activating window and the icon-to-card bridge.
     let internal = mode == OpenMode::Internal;
     let mode = if internal {
@@ -1022,17 +1045,17 @@ fn place_window(drawer: &WebviewWindow, rect: Rect, mode: OpenMode) -> Result<()
     if mode == OpenMode::Hover {
         flags |= SWP_NOACTIVATE;
     }
-    unsafe {
-        SetWindowPos(
-            HWND(drawer.hwnd()?.0),
-            None,
+    crate::win32::positioning::place_physical(
+        HWND(drawer.hwnd()?.0),
+        None,
+        (
             rect.x as i32,
             rect.y as i32,
             rect.width as i32,
             rect.height as i32,
-            flags,
-        )?;
-    }
+        ),
+        flags,
+    )?;
     Ok(())
 }
 
@@ -1359,6 +1382,10 @@ mod tests {
         s.layout = layout;
         let point = POINT { x: 400, y: 95 };
         let end = start + MORPH_TIME;
+        assert!(s
+            .drop_bounds(end - Duration::from_millis(1))
+            .contains(point));
+        assert_eq!(s.drop_bounds(end), s.layout.card);
         assert!(s.inside(point, end - Duration::from_millis(1)));
         assert!(!s.inside(point, end));
         assert!(s.inside(POINT { x: 1600, y: 95 }, end));
@@ -1382,6 +1409,24 @@ mod tests {
         assert!(update.continuous && update.band.is_none());
         assert_eq!((update.columns, update.visible_rows), (8, 6));
     }
+    #[test]
+    fn held_menu_rejects_close_acknowledgements_until_released() {
+        let sequence = AtomicU64::new(1);
+        let mut t = Transition {
+            menu_open: true,
+            generation: 1,
+            closing: None,
+        };
+        assert!(!t.change(&sequence, Some(CloseCause::Leave)));
+        assert!(!t.can_invalidate());
+        assert!(t.change(&sequence, Some(CloseCause::Removed)));
+        assert!(!t.can_hide(t.generation));
+        t.menu_open = false;
+        assert!(t.can_invalidate());
+        assert!(!t.can_hide(1));
+        assert!(t.can_hide(t.generation));
+    }
+
     #[test]
     fn cursor_bridge_cancels_grace_and_can_reverse_a_fade() {
         let mut grace = Grace::default();

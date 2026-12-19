@@ -26,8 +26,8 @@ function restingShelf(frame: HTMLElement, bounds: Box, shape: ShelfShape): Shelf
   }
   const path = frame.querySelector<SVGPathElement>("[data-shelf-hit]");
   const length = path?.getTotalLength() ?? 0;
-  if (!path || !length) return null;
-  const view = path.ownerSVGElement!.viewBox.baseVal;
+  const view = path?.ownerSVGElement?.viewBox.baseVal;
+  if (!path || !length || !view?.width || !view.height) return null;
   const x = (value: number) => bounds.left + value * (bounds.right - bounds.left) / view.width;
   const y = (value: number) => bounds.top + value * (bounds.bottom - bounds.top) / view.height;
   const count = Math.min(256, Math.max(3, Math.ceil(length / 6)));
@@ -68,8 +68,7 @@ export function useDockHitRegions(
     let shelfWave: ShelfWave | null = null;
     if (!motion.current.matches && cells.some(cell => !cell.classList.contains("separator")) && (reach || zoom > 1)) {
       const { baseStart, baseLength } = base;
-      // A cursor beyond either end is projected onto the end of the resting track.
-      const halfSpread = waveGeometry([], [], baseStart, baseLength, baseStart, extent, 1, zoom).spread / 2;
+      const halfSpread = waveGeometry([], [], baseStart, baseLength, baseStart + baseLength / 2, extent, 1, zoom).spread / 2;
       const maxIcons = {
         left: resting.left - (vertical ? edge === "right" ? reach : 0 : halfSpread),
         right: resting.right + (vertical ? edge === "left" ? reach : 0 : halfSpread),

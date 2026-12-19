@@ -1,6 +1,38 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { opaqueBounds, coverFit, circleMask, maskRadius, shapeKey } from "../src/iconShape.ts";
+import { opaqueBounds, coverFit, circleMask, maskRadius, shapeKey, rasterSize, shapedImage } from "../src/iconShape.ts";
+
+test("dimensionless artwork uses a square raster while normal images retain their aspect", () => {
+  for (const [naturalWidth, naturalHeight] of [[0, 0], [0, 48], [16, 0]]) {
+    assert.deepEqual(rasterSize({ naturalWidth, naturalHeight }), { width: 256, height: 256 });
+  }
+  assert.deepEqual(rasterSize({ naturalWidth: 12, naturalHeight: 6 }), { width: 256, height: 128 });
+});
+
+test("a failed shape decode is evicted and can retry the same zero-size SVG", async t => {
+  let attempts = 0;
+  const draws = [];
+  globalThis.Image = class {
+    naturalWidth = 0;
+    naturalHeight = 0;
+    async decode() { if (++attempts === 1) throw Error("temporarily unavailable"); }
+  };
+  globalThis.document = { createElement: () => ({
+    getContext: () => ({
+      drawImage: (_, ...args) => draws.push(args), getImageData: () => ({ data: new Uint8ClampedArray(256 ** 2 * 4) }),
+      clearRect() {}, beginPath() {}, roundRect() {}, fill() {},
+    }),
+    toDataURL: () => "png",
+  }) };
+  t.after(() => { delete globalThis.Image; delete globalThis.document; });
+  const render = () => shapedImage("retry.svg", "rounded", 8);
+  const first = render();
+  assert.equal(render(), first);
+  await assert.rejects(first, /temporarily unavailable/);
+  assert.equal(await render(), "png");
+  assert.deepEqual(draws, [[0, 0, 256, 256], [0, 0, 256, 256]]);
+  assert.equal(attempts, 2);
+});
 
 test("opaque bounds exclude transparent padding and use exclusive right/bottom edges", () => {
   const pixels = new Uint8ClampedArray(10 * 10 * 4).fill(31);

@@ -5,6 +5,7 @@ import { dragDetached } from "./dragIntent";
 import { crossedDragThreshold } from "./dockWave";
 import { drawerGridIndex, moveDrawerTile } from "./drawerIntent";
 import { useDropCommit, PhysicalDrag } from "./physicalDrag";
+import { trackWrite } from "./windowFlush";
 import { errorText, send, useEvent, type Group, type Item, type Report } from "./model";
 
 type Press = {
@@ -194,9 +195,9 @@ export function useDrawerTiles(items: Item[], group: Group | undefined, revision
     });
     buttons.forEach((button, i) => animateFrom(button, first[i], button === drag.button ? 160 : 220));
     if (!changed) return;
-    writes.current = writes.current.then(() =>
+    writes.current = trackWrite(writes.current.then(() =>
       send<number>("reorder_items", { groupId, ids: drag.order, expected: drag.original })
-    ).then(revision => {
+    )).then(revision => {
       setSaved(last => last?.order === drag.order ? { ...last, revision } : last);
     }, error => {
       setSaved(last => last?.order === drag.order ? undefined : last);

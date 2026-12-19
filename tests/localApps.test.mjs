@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { addScanDir, filterApps, localTargetKey, removeScanDir, reserveLocalTarget, scanDirLabel, scanDirsCacheKey, systemApps } from "../src/localApps.ts";
+import { addScanDir, filterApps, localAppPreview, localTargetKey, removeScanDir, reserveLocalTarget, scanDirLabel, scanDirsCacheKey, systemApps } from "../src/localApps.ts";
 
 test("system catalog includes distinct launch targets and the available terminal", () => {
   for (const terminal of ["wt.exe", "cmd.exe"]) {
@@ -33,6 +33,27 @@ test("local app additions reject equivalent existing or in-flight targets and al
   assert.equal(reserveLocalTarget(key, existing, pending), false);
   pending.delete(key);
   assert.equal(reserveLocalTarget(key, existing, pending), true);
+});
+
+test("launcher arguments distinguish installed, pending and already added shortcuts", () => {
+  const target = "C:/Apps/Player.exe";
+  const existing = new Set([localTargetKey(target)]);
+  const pending = new Set();
+  const launcher = localTargetKey(target, '--vm "Work A"');
+  assert.equal(reserveLocalTarget(launcher, existing, pending), true);
+  assert.equal(reserveLocalTarget(localTargetKey(target, '--vm "Work B"'), existing, pending), true);
+  pending.clear();
+  existing.add(localTargetKey("c:\\apps\\PLAYER.EXE", '  --vm\t  "Work A"  '));
+  assert.equal(reserveLocalTarget(launcher, existing, pending), false);
+  assert.equal(existing.has(localTargetKey(target, '--vm "work A"')), false);
+  assert.equal(existing.has(localTargetKey(target, " ")), true);
+});
+
+test("previews use the original link when available", () => {
+  const target = "C:/Apps/Player.exe";
+  const iconSource = "C:/Apps/Work.lnk";
+  assert.equal(localAppPreview({ target, iconSource }), "preview/" + iconSource);
+  assert.equal(localAppPreview({ target }), "preview/" + target);
 });
 
 test("scan directories deduplicate case-insensitively, normalize slashes, and build stable cache keys", () => {

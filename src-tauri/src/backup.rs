@@ -5,7 +5,7 @@ use std::{
     fs::{self, File},
     io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     os::windows::fs::MetadataExt,
-    path::Path,
+    path::{Path, PathBuf},
 };
 use tempfile::TempDir;
 
@@ -246,6 +246,14 @@ fn export_dir(
                 .to_str()
                 .ok_or("备份文件名不是有效的 Unicode。")?
         );
+        // Older releases stored disposable previews beside the UUID icons.
+        if prefix == "icons"
+            && name.starts_with("icons/preview-")
+            && name.ends_with(".png")
+            && metadata.is_file()
+        {
+            continue;
+        }
         entry_path(&name)?;
         if metadata.is_dir() {
             export_dir(&entry.path(), &name, zip, out, summary)?;
@@ -257,7 +265,7 @@ fn export_dir(
     Ok(())
 }
 
-pub fn export(data: &Path, destination: &Path, config: &Config) -> Result<BackupSummary> {
+pub fn export(data: &Path, destination: &Path) -> Result<BackupSummary> {
     let parent = destination
         .parent()
         .ok_or("备份路径无效。")?
@@ -270,7 +278,7 @@ pub fn export(data: &Path, destination: &Path, config: &Config) -> Result<Backup
     }) {
         return Err("请选择配置、图标和字体目录之外的位置保存备份。".into());
     }
-    let config = serde_json::to_vec_pretty(config)?;
+    let config = serde_json::to_vec_pretty(&Config::read_saved(&data)?)?;
     if config.len() as u64 > CONFIG_LIMIT {
         return Err(TOO_LARGE.into());
     }
@@ -473,9 +481,46 @@ impl PendingRestore {
 }
 
 pub fn recover_incomplete(data: &Path) -> Result<()> {
+    let retained = rollback_pending(data)?;
+    // Only sweep on startup. Another runtime import may still be staging its archive.
+    let entries = match fs::read_dir(data) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            eprintln!("无法扫描备份暂存目录：{err}");
+            return Ok(());
+        }
+    };
+    for entry in entries {
+        let result = entry.and_then(|entry| {
+            if !entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(RESTORE_PREFIX)
+            {
+                return Ok(());
+            }
+            let info = entry.metadata()?;
+            if info.is_dir()
+                && info.file_attributes() & REPARSE == 0
+                && retained.as_ref() != Some(&entry.path())
+            {
+                cleanup_stage(&entry.path());
+            }
+            Ok(())
+        });
+        if let Err(err) = result {
+            eprintln!("无法检查备份暂存目录：{err}");
+        }
+    }
+    Ok(())
+}
+
+// A locked marker still needs its stage for the next startup's idempotent rollback.
+fn rollback_pending(data: &Path) -> Result<Option<PathBuf>> {
     let marker = data.join(RESTORE_MARKER);
     let Some(marker_info) = metadata(&marker)? else {
-        return Ok(());
+        return Ok(None);
     };
     if !marker_info.is_file()
         || marker_info.file_attributes() & REPARSE != 0
@@ -506,6 +551,10 @@ pub fn recover_incomplete(data: &Path) -> Result<()> {
     for (name, existed) in MANAGED.into_iter().zip(pending.originals).rev() {
         let live = data.join(name);
         let old = previous.join(name);
+        if !existed && metadata(&stage.join(name))?.is_some() {
+            // Already rolled back (or never installed). Keep any subsequently created live files.
+            continue;
+        }
         if existed && metadata(&old)?.is_none() {
             // Either this rename never started or a previous recovery restored it.
             if metadata(&live)?.is_none() {
@@ -520,14 +569,28 @@ pub fn recover_incomplete(data: &Path) -> Result<()> {
             fs::rename(old, live)?;
         }
     }
-    finish_restore(data, &stage)
+    if let Err(err) = RestoreMarker(data).commit() {
+        eprintln!("备份已回滚，无法清理恢复标记：{err}");
+        return Ok(Some(stage));
+    }
+    cleanup_stage(&stage);
+    Ok(None)
 }
 
-fn finish_restore(data: &Path, stage: &Path) -> Result<()> {
-    // Once the marker is gone, cleanup may be interrupted without undoing data.
-    fs::remove_file(data.join(RESTORE_MARKER))?;
-    fs::remove_dir_all(stage)?;
-    Ok(())
+pub struct RestoreMarker<'a>(&'a Path);
+
+impl RestoreMarker<'_> {
+    // The last fallible step before publishing the new configuration.
+    pub fn commit(self) -> Result<()> {
+        fs::remove_file(self.0.join(RESTORE_MARKER))?;
+        Ok(())
+    }
+}
+
+fn cleanup_stage(stage: &Path) {
+    if let Err(err) = fs::remove_dir_all(stage) {
+        eprintln!("无法清理备份暂存目录 {}：{err}", stage.display());
+    }
 }
 
 pub struct StagedBackup {
@@ -555,7 +618,7 @@ impl StagedBackup {
     pub fn apply(
         self,
         data: &Path,
-        commit: impl FnOnce(Config) -> Result<()>,
+        commit: impl FnOnce(Config, RestoreMarker<'_>) -> Result<()>,
     ) -> Result<BackupSummary> {
         let StagedBackup {
             stage,
@@ -575,10 +638,10 @@ impl StagedBackup {
                 }
                 fs::rename(stage.join(name), data.join(name))?;
             }
-            commit(config)
+            commit(config, RestoreMarker(data))
         })();
         if let Err(err) = result {
-            if let Err(rollback) = recover_incomplete(data) {
+            if let Err(rollback) = rollback_pending(data) {
                 return Err(format!(
                     "恢复失败：{err}。回滚未完成：{rollback}。备份暂存目录：{}。",
                     stage.display()
@@ -587,7 +650,7 @@ impl StagedBackup {
             }
             return Err(err);
         }
-        finish_restore(data, &stage)?;
+        cleanup_stage(&stage);
         Ok(summary)
     }
 }
@@ -595,7 +658,7 @@ impl StagedBackup {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Cursor;
+    use std::{io::Cursor, os::windows::fs::OpenOptionsExt};
 
     fn fixture(path: &Path, entries: &[(&str, &[u8])]) -> Result<()> {
         let mut out = File::create(path)?;
@@ -627,15 +690,16 @@ mod tests {
 
         let archive = source.path().join("备份.zip");
         let expected = BackupSummary { icons: 1, fonts: 1 };
-        assert_eq!(export(source.path(), &archive, &original)?, expected);
+        assert_eq!(export(source.path(), &archive)?, expected);
         let data = tempfile::tempdir()?;
         Config::load(data.path())?;
         fs::write(data.path().join("icons/stale.png"), b"old")?;
         fs::write(data.path().join("fonts/stale.woff2"), b"old")?;
-        let restored = StagedBackup::read(data.path(), &archive)?.apply(data.path(), |config| {
-            assert_eq!(config.settings.custom_css, original.settings.custom_css);
-            Ok(())
-        })?;
+        let restored =
+            StagedBackup::read(data.path(), &archive)?.apply(data.path(), |config, marker| {
+                assert_eq!(config.settings.custom_css, original.settings.custom_css);
+                marker.commit()
+            })?;
         assert_eq!(restored, expected);
         assert_eq!(
             serde_json::to_value(Config::read_saved(data.path())?)?,
@@ -655,18 +719,43 @@ mod tests {
     #[test]
     fn empty_assets_restore_as_empty_directories() -> Result<()> {
         let source = tempfile::tempdir()?;
-        let config = Config::load(source.path())?;
+        Config::load(source.path())?;
+        fs::create_dir_all(source.path().join("cache/preview"))?;
+        fs::write(source.path().join("cache/preview/a.png"), b"preview")?;
+        fs::write(source.path().join("icons/preview-old.png"), b"legacy")?;
         let archive = source.path().join("backup.zip");
-        assert_eq!(
-            export(source.path(), &archive, &config)?,
-            BackupSummary::default()
-        );
+        assert_eq!(export(source.path(), &archive)?, BackupSummary::default());
         let data = tempfile::tempdir()?;
-        let restored = StagedBackup::read(data.path(), &archive)?.apply(data.path(), |_| Ok(()))?;
+        let restored = StagedBackup::read(data.path(), &archive)?
+            .apply(data.path(), |_, marker| marker.commit())?;
         assert_eq!(restored, BackupSummary::default());
         for name in ["icons", "fonts"] {
             assert_eq!(fs::read_dir(data.path().join(name))?.count(), 0);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_ids_block_export_and_import_before_replacement() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        Config::load(data.path())?;
+        let archive = data.path().join("backup.zip");
+        export(data.path(), &archive)?;
+        let good = fs::read(&archive)?;
+        let id = uuid::Uuid::new_v4();
+        let invalid = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion":1, "settings":{}, "items":[
+                {"kind":"group", "id":id}, {"kind":"separator", "id":id}
+            ]
+        }))?;
+        fs::write(data.path().join("config.json"), &invalid)?;
+        assert!(export(data.path(), &archive).is_err());
+        assert_eq!(fs::read(&archive)?, good);
+        let live = tempfile::tempdir()?;
+        Config::load(live.path())?;
+        fixture(&archive, &[("config.json", &invalid)])?;
+        assert!(StagedBackup::read(live.path(), &archive).is_err());
+        assert!(Config::read_saved(live.path())?.items.is_empty());
         Ok(())
     }
 
@@ -753,6 +842,106 @@ mod tests {
     }
 
     #[test]
+    fn locked_marker_rolls_back_before_publication() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let mut config = Config::load(data.path())?;
+        config.settings.custom_css = "new".into();
+        let archive = data.path().join("backup.zip");
+        fixture(&archive, &[("config.json", &serde_json::to_vec(&config)?)])?;
+        let staged = StagedBackup::read(data.path(), &archive)?;
+        let mut published = false;
+        let result = staged.apply(data.path(), |_, marker| {
+            let _lock = File::options()
+                .read(true)
+                .share_mode(1)
+                .open(data.path().join(RESTORE_MARKER))?;
+            marker.commit()?;
+            published = true;
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert!(!published);
+        assert!(Config::read_saved(data.path())?
+            .settings
+            .custom_css
+            .is_empty());
+        assert!(!data.path().join(RESTORE_MARKER).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn startup_retains_a_locked_marker_stage_and_preserves_later_edits() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let root = data.path();
+        let stage = root.join(".restore-test");
+        fs::create_dir_all(stage.join("previous"))?;
+        fs::create_dir(stage.join("icons"))?;
+        fs::create_dir(stage.join("fonts"))?;
+        PendingRestore::write(root, &stage)?;
+        fs::write(root.join("config.json"), b"interrupted restore")?;
+        let lock = File::options()
+            .read(true)
+            .share_mode(1)
+            .open(root.join(RESTORE_MARKER))?;
+        recover_incomplete(root)?;
+        assert!(stage.is_dir());
+        assert!(!root.join("config.json").exists());
+        let mut config = Config::load(root)?;
+        fs::write(root.join("icons/later.png"), b"keep")?;
+        config.settings.custom_css = "later edits".into();
+        config.save(root)?;
+        drop(lock);
+        recover_incomplete(root)?;
+        assert!(!stage.exists());
+        assert_eq!(Config::read_saved(root)?.settings.custom_css, "later edits");
+        assert_eq!(fs::read(root.join("icons/later.png"))?, b"keep");
+        Ok(())
+    }
+
+    #[test]
+    fn locked_previous_file_does_not_fail_a_committed_restore() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let mut config = Config::load(data.path())?;
+        config.settings.custom_css = "new".into();
+        let archive = data.path().join("backup.zip");
+        fixture(&archive, &[("config.json", &serde_json::to_vec(&config)?)])?;
+        let staged = StagedBackup::read(data.path(), &archive)?;
+        let stage = staged.stage.path().to_owned();
+        let mut lock = None;
+        staged.apply(data.path(), |_, marker| {
+            lock = Some(
+                File::options()
+                    .read(true)
+                    .share_mode(1)
+                    .open(stage.join("previous/config.json"))?,
+            );
+            marker.commit()
+        })?;
+        assert!(!data.path().join(RESTORE_MARKER).exists());
+        recover_incomplete(data.path())?;
+        assert!(stage.exists());
+        assert_eq!(Config::read_saved(data.path())?.settings.custom_css, "new");
+        drop(lock);
+        recover_incomplete(data.path())?;
+        assert!(!stage.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn startup_sweeps_only_stale_restore_directories() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        fs::create_dir_all(data.path().join(".restore-old/previous"))?;
+        fs::create_dir(data.path().join(".restore-unused"))?;
+        fs::create_dir(data.path().join("cache"))?;
+        fs::write(data.path().join(".restore-file"), b"keep")?;
+        recover_incomplete(data.path())?;
+        assert!(data.path().join("cache").is_dir());
+        assert!(data.path().join(".restore-file").is_file());
+        assert_eq!(fs::read_dir(data.path())?.count(), 2);
+        Ok(())
+    }
+
+    #[test]
     fn failed_commit_rolls_back_replacement() -> Result<()> {
         let data = tempfile::tempdir()?;
         let mut config = Config::load(data.path())?;
@@ -770,7 +959,7 @@ mod tests {
         )?;
         let staged = StagedBackup::read(data.path(), &archive)?;
         assert!(staged
-            .apply(data.path(), |_| Err("commit failed".into()))
+            .apply(data.path(), |_, _| Err("commit failed".into()))
             .is_err());
         assert_eq!(fs::read(data.path().join("config.json"))?, original);
         assert_eq!(fs::read(data.path().join("fonts/keep.woff2"))?, b"keep");

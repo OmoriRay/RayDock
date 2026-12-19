@@ -1,11 +1,12 @@
 {
   "name": "ray-dock",
-  "version": "0.1.94",
+  "version": "0.1.95",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "vite build",
+    "test": "node --test --test-isolation=none tests/*.test.mjs",
     "tauri": "tauri"
   },
   "dependencies": {

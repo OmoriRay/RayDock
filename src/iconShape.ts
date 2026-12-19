@@ -38,6 +38,12 @@ export function shapeKey(src: string, shape: MaskShape, radius: number) {
 
 const cache = new Map<string, Promise<string>>();
 
+export function rasterSize({ naturalWidth, naturalHeight }: HTMLImageElement) {
+  if (!naturalWidth || !naturalHeight) return { width: size, height: size };
+  const ratio = size / Math.max(naturalWidth, naturalHeight);
+  return { width: naturalWidth * ratio, height: naturalHeight * ratio };
+}
+
 async function render(src: string, shape: MaskShape, radius: number) {
   const image = new Image();
   image.crossOrigin = "anonymous";
@@ -49,8 +55,7 @@ async function render(src: string, shape: MaskShape, radius: number) {
   if (!ctx) throw new Error("Canvas unavailable");
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = "high";
-  const ratio = size / Math.max(image.naturalWidth, image.naturalHeight);
-  const w = image.naturalWidth * ratio, h = image.naturalHeight * ratio;
+  const { width: w, height: h } = rasterSize(image);
   ctx.drawImage(image, (size - w) / 2, (size - h) / 2, w, h);
   const fit = coverFit(opaqueBounds(ctx.getImageData(0, 0, size, size).data, size, size), shape);
   ctx.clearRect(0, 0, size, size);
@@ -74,7 +79,10 @@ async function render(src: string, shape: MaskShape, radius: number) {
 
 export function shapedImage(src: string, shape: MaskShape, radius: number) {
   const key = shapeKey(src, shape, radius);
-  const result = cache.get(key) ?? render(src, shape, radius);
+  const result = cache.get(key) ?? render(src, shape, radius).catch(error => {
+    if (cache.get(key) === result) cache.delete(key);
+    throw error;
+  });
   cache.delete(key);
   cache.set(key, result);
   if (cache.size > 256) cache.delete(cache.keys().next().value!);

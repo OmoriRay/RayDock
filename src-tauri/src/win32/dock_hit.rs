@@ -189,6 +189,7 @@ pub fn dock_hit_regions(
 pub struct DockHitTest {
     regions: Option<DockHitRegions>,
     pub resting_bounds: RECT,
+    hit: bool,
     layered: Option<bool>,
     hovered: bool,
     exit_pending: bool,
@@ -197,6 +198,20 @@ pub struct DockHitTest {
 impl DockHitTest {
     fn release_hover(&mut self) {
         self.hovered = false;
+    }
+
+    pub fn genuine_hover(&mut self, hwnd: HWND, cursor: POINT) -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, WindowFromPoint, GA_ROOT};
+
+        if !self.hit {
+            return false;
+        }
+        let on_dock = unsafe { GetAncestor(WindowFromPoint(cursor), GA_ROOT) == hwnd };
+        // Passing behind another window must not arm the expanded hover area.
+        if !on_dock {
+            self.release_hover();
+        }
+        on_dock
     }
 
     pub fn begin_menu(&mut self, hwnd: HWND) -> Result<()> {
@@ -215,6 +230,7 @@ impl DockHitTest {
         in_drawer: bool,
     ) -> Result<bool> {
         if active {
+            self.hit = false;
             self.exit_pending = false;
             self.apply(hwnd, false)?;
             return Ok(false);
@@ -232,6 +248,7 @@ impl DockHitTest {
                 false,
             ),
         };
+        self.hit = hit;
         self.hovered = hovered && !in_drawer;
         let ignore = pass_through(hit, captured);
         let changed = self.apply(hwnd, ignore)?;

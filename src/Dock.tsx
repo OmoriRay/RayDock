@@ -1,8 +1,8 @@
-import { scopeDockCss } from "./customCss";
+import { scopeCustomCss } from "./customCss";
 import { useDockHitRegions } from "./dockHitRegions";
 import type { DockLayout } from "./dockHitRegions";
 import { PerspectiveShelf } from "./PerspectiveShelf.tsx";
-import { dragDetached, railBounds, type Bounds, type Route } from "./dragIntent";
+import { dragDetached, railBounds, type Bounds } from "./dragIntent";
 import { DrawerIntent, groupHoverStrip } from "./drawerIntent";
 import { GroupCover, ShortcutFace } from "./GroupCover";
 import { PhysicalDrag, useDropCommit, useDragSurface } from "./physicalDrag";
@@ -106,12 +106,15 @@ class DockRail extends Component<RailProps> {
     for (const [cell, first] of positions) {
       if (!cell.isConnected || cell.matches(".dragging,.settling")) continue;
       this.shifts.get(cell)?.cancel();
+      this.shifts.delete(cell);
       const delta = first - visualCenter(cell.getBoundingClientRect(), this.props.vertical);
       if (Math.abs(delta) < 0.5) continue;
       const shift = cell.animate([{ translate: mainTranslate(delta, this.props.vertical) }, { translate: "0px 0px" }],
         { duration: 230, easing, composite: "add" });
       this.shifts.set(cell, shift);
-      shift.onfinish = () => this.shifts.delete(cell);
+      shift.onfinish = shift.oncancel = () => {
+        if (this.shifts.get(cell) === shift) this.shifts.delete(cell);
+      };
     }
   }
 
@@ -123,27 +126,14 @@ export function Dock({ snapshot, report, message }: { snapshot: Snapshot; report
   const customStyle = useRef<HTMLStyleElement>(null);
   useLayoutEffect(() => {
     const style = document.createElement("style");
-    style.id = "aero-custom-css";
+    style.id = "raydock-custom-css";
     document.head.append(style);
     customStyle.current = style;
     return () => style.remove();
   }, []);
   const { customCss } = settings;
   useLayoutEffect(() => {
-    const style = customStyle.current!;
-    const scoped = scopeDockCss(customCss, '[data-ray-dock="true"]');
-    if (scoped) {
-      // The browser must parse the entire draft as one rule. Incomplete drafts can
-      // contain bad URL tokens or other syntax that changes how braces are parsed.
-      try {
-        new CSSStyleSheet().insertRule(scoped);
-      } catch (error) {
-        if (!(error instanceof DOMException) || error.name !== "SyntaxError") throw error;
-        style.textContent = "";
-        return;
-      }
-    }
-    style.textContent = scoped;
+    customStyle.current!.textContent = scopeCustomCss(customCss);
   }, [customCss]);
   const vertical = settings.edge === "left" || settings.edge === "right";
   const surface = useRef<HTMLElement>(null);
@@ -282,7 +272,7 @@ export function Dock({ snapshot, report, message }: { snapshot: Snapshot; report
 
     const label = tooltip.current!;
     const hovered = !busy && cursor && document.elementFromPoint(cursor.x, cursor.y)?.closest<HTMLElement>(".dock-cell");
-    label.hidden = !hovered || hovered.dataset.cell === drawerId || Boolean(drag.current);
+    label.hidden = !hovered || hovered.hasAttribute("data-group") || Boolean(drag.current);
     if (!label.hidden && hovered) {
       const name = hovered.getAttribute("aria-label");
       if (label.textContent !== name) label.textContent = name;
@@ -302,7 +292,7 @@ export function Dock({ snapshot, report, message }: { snapshot: Snapshot; report
     }
     renderWave(rest, active);
     if (ramping || motion.along !== goal) frame.current = requestAnimationFrame(paint);
-  }, [drawerId, inward, layout, releaseExpandedHit, renderWave, vertical]);
+  }, [inward, layout, releaseExpandedHit, renderWave, vertical]);
 
   const queueWave = useCallback(() => {
     wave.current.requestedAt = performance.now();
@@ -331,7 +321,8 @@ export function Dock({ snapshot, report, message }: { snapshot: Snapshot; report
           bottom: Math.max(rect.bottom, wave?.bottom ?? rect.bottom),
         };
       return {
-        id: cell.dataset.cell!, group: cell.hasAttribute("data-group"), center: centers[i],
+        id: cell.dataset.cell!, center: centers[i],
+        groupBounds: cell.hasAttribute("data-group") && wave ? railBounds(wave, viewport, vertical) : undefined,
         bounds: railBounds(slotRect, viewport, vertical),
       };
     }) : [];
@@ -348,7 +339,8 @@ export function Dock({ snapshot, report, message }: { snapshot: Snapshot; report
     } else {
       springIntent.leave();
       setDropGroup(undefined);
-      setSlot(preview ? (preview.before ? visibleItems.findIndex(i => i.id === preview.before) : items.length) : null);
+      const idx = visibleItems.findIndex(i => i.id === preview?.before);
+      setSlot(preview ? (idx < 0 ? visibleItems.length : idx) : null);
     }
     queueWave();
   }, report);
@@ -418,10 +410,8 @@ export function Dock({ snapshot, report, message }: { snapshot: Snapshot; report
 
   useEffect(() => {
     const visibilityChanged = () => { if (document.hidden) clearHover(); };
-    window.addEventListener("blur", clearHover);
     document.addEventListener("visibilitychange", visibilityChanged);
     return () => {
-      window.removeEventListener("blur", clearHover);
       document.removeEventListener("visibilitychange", visibilityChanged);
     };
   }, [clearHover]);
@@ -435,8 +425,9 @@ export function Dock({ snapshot, report, message }: { snapshot: Snapshot; report
   }, [queueWave, visibleItems]);
 
   async function openMenu(id: string | null) {
-    if (menuOpen.current || drag.current || external.current) return;
+    if (menuOpen.current || movingShelf.current || drag.current || external.current) return;
     clearHover();
+    springIntent.leave();
     Object.assign(wave.current.ramp, { amount: 0, from: 0, target: 0 });
     if (layout.current) renderWave(layout.current, null);
     menuOpen.current = true;
@@ -500,6 +491,7 @@ export function Dock({ snapshot, report, message }: { snapshot: Snapshot; report
 
   function launch(id: string, cell: HTMLElement, keyboard = false) {
     if (items.find(item => item.id === id)?.kind === "group") { intent.cancel(); toggleGroup(id, keyboard ? "keyboard" : "click"); return; }
+    report("");
     command("launch_item", { id });
     if (!reducedMotion.matches) {
       const motion = cell.querySelector<HTMLElement>(".dock-icon-motion")!;
@@ -562,6 +554,26 @@ export function Dock({ snapshot, report, message }: { snapshot: Snapshot; report
     settle.current = null;
     setSettling(null);
   }
+
+  // A removed cell or changed axis cannot be animated back into its old slot.
+  const resetDrag = useEffectEvent(() => {
+    const pending = drag.current;
+    if (pending) {
+      pending.session?.cancel();
+      releasePress(pending);
+      pending.cell.style.removeProperty("translate");
+      setRemoveWidth(0);
+      setDragging(null);
+    }
+    stopSettle();
+    stopSlides();
+    setDragOrder(null);
+    clearHover();
+  });
+  const itemOrder = items.map(item => item.id).join(",");
+  useLayoutEffect(() => {
+    if (drag.current || settle.current) resetDrag();
+  }, [itemOrder, settings.edge]);
 
   useLayoutEffect(() => {
     const pending = drag.current;
@@ -754,10 +766,11 @@ export function Dock({ snapshot, report, message }: { snapshot: Snapshot; report
     flushSync(() => setDragOrder(next));
   }
 
-  async function saveOrder(ids: string[]) {
+  async function saveOrder(pending: Drag) {
+    const ids = pending.order;
     const sequence = ++reorderSequence.current;
     setReorder({ sequence, ids, revision: null });
-    const save = trackWrite(saveTail.current.then(() => send<number>("reorder_items", { ids })));
+    const save = trackWrite(saveTail.current.then(() => send<number>("reorder_items", { ids, expected: pending.initialOrder })));
     saveTail.current = save.then(() => undefined, () => undefined);
     try {
       const revision = await save;
@@ -772,14 +785,14 @@ export function Dock({ snapshot, report, message }: { snapshot: Snapshot; report
     setRemoveWidth(0);
     settle.current = {
       cell: pending.cell, center: visualCenter(pending.cell.getBoundingClientRect(), vertical),
-      pointer: pointer.current!,
+      pointer: pointer.current ?? pending.anchor,
     };
     releasePress(pending);
     setDragging(null);
     setSettling(pending.id);
     if (pending.order.some((id, i) => id !== pending.initialOrder[i])) {
       if (cancelled) captureSiblings(pending.cell);
-      else void saveOrder(pending.order);
+      else void saveOrder(pending);
     }
     setDragOrder(cancelled ? pending.initialOrder : null);
     queueWave();
@@ -796,9 +809,8 @@ export function Dock({ snapshot, report, message }: { snapshot: Snapshot; report
       const group = groupAt(pending, cursor);
       pending.finishing = true;
       springIntent.leave();
-      void pending.session!.drop(cursor).then(async result => {
+      void pending.session!.drop(cursor, group?.id).then(async route => {
         if (drag.current !== pending) return;
-        const route: Route = result.kind === "local" && group ? { kind: "move", group: group.id } : result;
         if (route.kind === "local") {
           pending.coordinate = vertical ? cursor.y : cursor.x;
           reorderAt(pending);
@@ -849,7 +861,7 @@ export function Dock({ snapshot, report, message }: { snapshot: Snapshot; report
   useEffect(() => {
     const escape = (event: globalThis.KeyboardEvent) => { if (event.key === "Escape") cancelDrag(); };
     window.addEventListener("keydown", escape);
-    const blur = () => cancelDrag();
+    const blur = () => resetDrag();
     window.addEventListener("blur", blur);
     return () => {
       window.removeEventListener("keydown", escape);

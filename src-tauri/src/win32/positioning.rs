@@ -12,9 +12,9 @@ use windows::Win32::{
         WindowsAndMessaging::{
             GetCursorPos, GetWindowLongPtrW, GetWindowRect, SendMessageW, SetWindowLongPtrW,
             SetWindowPos, GWL_EXSTYLE, HTCAPTION, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST,
-            MONITORINFOF_PRIMARY, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE,
-            SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, WM_NCLBUTTONDOWN,
-            WS_EX_NOACTIVATE,
+            MONITORINFOF_PRIMARY, SET_WINDOW_POS_FLAGS, SWP_FRAMECHANGED, SWP_HIDEWINDOW,
+            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
+            SWP_SHOWWINDOW, WM_NCLBUTTONDOWN, WS_EX_NOACTIVATE,
         },
     },
 };
@@ -598,25 +598,70 @@ impl Placement {
                 }
             })
         };
-        unsafe { SetWindowPos(hwnd, order, b.left, b.top, width, height, flags) }
+        place_physical(hwnd, order, (b.left, b.top, width, height), flags)
     }
 }
 
-fn set_focusable(hwnd: HWND, focusable: bool) -> windows::core::Result<()> {
+pub(crate) fn place_physical(
+    hwnd: HWND,
+    order: Option<HWND>,
+    (x, y, width, height): (i32, i32, i32, i32),
+    flags: SET_WINDOW_POS_FLAGS,
+) -> windows::core::Result<()> {
+    apply_at_dpi(
+        order,
+        flags,
+        || unsafe { GetDpiForWindow(hwnd) },
+        |order, flags| unsafe { SetWindowPos(hwnd, order, x, y, width, height, flags) },
+    )
+}
+
+fn apply_at_dpi(
+    order: Option<HWND>,
+    flags: SET_WINDOW_POS_FLAGS,
+    mut dpi: impl FnMut() -> u32,
+    mut apply: impl FnMut(Option<HWND>, SET_WINDOW_POS_FLAGS) -> windows::core::Result<()>,
+) -> windows::core::Result<()> {
+    let before = dpi();
+    apply(order, flags)?;
+    if dpi() != before {
+        // WM_DPICHANGED can replace the requested physical frame during the move.
+        apply(None, SWP_NOACTIVATE | SWP_NOZORDER)?;
+    }
+    Ok(())
+}
+
+fn focus_style(style: isize, focusable: bool) -> isize {
     let no_activate = WS_EX_NOACTIVATE.0 as isize;
+    if focusable {
+        style & !no_activate
+    } else {
+        style | no_activate
+    }
+}
+
+fn write_style(hwnd: HWND, style: isize) -> windows::core::Result<()> {
     unsafe {
-        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let updated = if focusable {
-            style & !no_activate
-        } else {
-            style | no_activate
-        };
-        if updated != style {
-            SetLastError(ERROR_SUCCESS);
-            if SetWindowLongPtrW(hwnd, GWL_EXSTYLE, updated) == 0 {
-                GetLastError().ok()?;
-            }
+        SetLastError(ERROR_SUCCESS);
+        if SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style) == 0 {
+            GetLastError().ok()?;
         }
+    }
+    Ok(())
+}
+
+fn set_focusable(hwnd: HWND, focusable: bool) -> windows::core::Result<()> {
+    let style = unsafe {
+        SetLastError(ERROR_SUCCESS);
+        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        if style == 0 {
+            GetLastError().ok()?;
+        }
+        style
+    };
+    let updated = focus_style(style, focusable);
+    if updated != style {
+        write_style(hwnd, updated)?;
     }
     Ok(())
 }
@@ -625,6 +670,40 @@ fn set_focusable(hwnd: HWND, focusable: bool) -> windows::core::Result<()> {
 mod tests {
     use super::*;
     use crate::config::Config;
+
+    #[test]
+    fn placement_focus_preserves_other_extended_style_bits() {
+        let other = 0x80088;
+        let original = other | WS_EX_NOACTIVATE.0 as isize;
+        assert_eq!(focus_style(original, true), other);
+        assert_eq!(focus_style(other, true), other);
+        assert_eq!(focus_style(other, false), original);
+    }
+
+    #[test]
+    fn only_cross_dpi_placement_reapplies_the_frame_without_activation_or_reordering() -> Result<()>
+    {
+        for (before, after) in [(96, 144), (144, 96), (144, 144)] {
+            let mut readings = [before, after].into_iter();
+            let mut calls = Vec::new();
+            let first = SWP_SHOWWINDOW | SWP_NOSIZE;
+            apply_at_dpi(
+                Some(HWND_TOPMOST),
+                first,
+                || readings.next().unwrap(),
+                |order, flags| {
+                    calls.push((order, flags));
+                    Ok(())
+                },
+            )?;
+            assert_eq!(calls[0], (Some(HWND_TOPMOST), first));
+            assert_eq!(calls.len(), if before == after { 1 } else { 2 });
+            if before != after {
+                assert_eq!(calls[1], (None, SWP_NOACTIVATE | SWP_NOZORDER));
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn desktop_is_allowed_immediately_after_app_or_shell_focus() {

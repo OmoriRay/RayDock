@@ -53,6 +53,14 @@ pub struct Worker(mpsc::Sender<Job>);
 pub struct Extracted {
     pub name: String,
     pub png: Result<Vec<u8>>,
+    pub launch: Option<LinkLaunch>,
+}
+
+pub struct LinkLaunch {
+    pub target: String,
+    pub args: Option<String>,
+    pub working_dir: Option<String>,
+    pub custom_icon: bool,
 }
 
 #[derive(serde::Deserialize)]
@@ -158,35 +166,6 @@ impl Worker {
         .await
     }
 
-    pub async fn repair_small_icons(
-        &self,
-        shortcuts: Vec<(uuid::Uuid, bool, PathBuf, PathBuf)>,
-    ) -> Result<Vec<(uuid::Uuid, Vec<u8>)>> {
-        self.request(move |factory| {
-            let mut repairs = Vec::new();
-            for (id, custom, cache, target) in shortcuts {
-                if custom {
-                    continue;
-                }
-                let saved = match std::fs::read(&cache) {
-                    Ok(saved) => saved,
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(err) => {
-                        eprintln!("无法读取缓存图标 {}：{err}", cache.display());
-                        continue;
-                    }
-                };
-                match repair_small_icon(factory, &saved, &target) {
-                    Ok(Some(png)) => repairs.push((id, png)),
-                    Ok(None) => (),
-                    Err(err) => eprintln!("无法修复缓存图标 {}：{err}", cache.display()),
-                }
-            }
-            Ok(repairs)
-        })
-        .await
-    }
-
     pub async fn broken(&self, path: PathBuf) -> Result<bool> {
         self.request(move |_| {
             if crate::launch::is_shell_target(&path.to_string_lossy()) {
@@ -206,6 +185,39 @@ impl Worker {
     }
 }
 
+pub fn repair_small_icons(
+    shortcuts: Vec<(uuid::Uuid, bool, PathBuf, PathBuf)>,
+    assets: &std::sync::RwLock<()>,
+) -> Result<Vec<(uuid::Uuid, Vec<u8>)>> {
+    let _apartment = ComApartment::initialize()?;
+    let factory =
+        unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)? };
+    let mut repairs = Vec::new();
+    for (id, custom, cache, target) in shortcuts {
+        if custom {
+            continue;
+        }
+        let saved = {
+            let _assets = assets.read().expect("portable assets lock");
+            std::fs::read(&cache)
+        };
+        let saved = match saved {
+            Ok(saved) => saved,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                eprintln!("无法读取缓存图标 {}：{err}", cache.display());
+                continue;
+            }
+        };
+        match repair_small_icon(&factory, &saved, &target) {
+            Ok(Some(png)) => repairs.push((id, png)),
+            Ok(None) => (),
+            Err(err) => eprintln!("无法修复缓存图标 {}：{err}", cache.display()),
+        }
+    }
+    Ok(repairs)
+}
+
 pub fn extract(path: &Path) -> Result<Extracted> {
     let _apartment = ComApartment::initialize()?;
     let factory: IWICImagingFactory =
@@ -222,10 +234,17 @@ fn extract_with_factory(factory: &IWICImagingFactory, path: &Path) -> Extracted 
         .or_else(|| crate::launch::resolve_command(&target));
     let display = resolved.as_deref().unwrap_or(path);
     let custom = link.as_ref().and_then(|link| icon_of_link(link, path));
+    let target_icon = || native_icon(factory, display, 0).or_else(|_| shell_icon(factory, display));
     let png = if let Some((file, index)) = &custom {
-        native_icon(factory, file, *index).or_else(|_| shell_icon(factory, path))
+        native_icon(factory, file, *index)
+            .or_else(|_| shell_icon(factory, path))
+            .or_else(|_| target_icon())
+    } else if link.is_some() && display != path {
+        native_icon(factory, display, 0)
+            .or_else(|_| shell_icon(factory, path))
+            .or_else(|_| shell_icon(factory, display))
     } else {
-        native_icon(factory, display, 0).or_else(|_| shell_icon(factory, display))
+        target_icon()
     }
     .or_else(|err| {
         let system = std::env::var_os("SystemRoot").map(PathBuf::from);
@@ -234,7 +253,7 @@ fn extract_with_factory(factory: &IWICImagingFactory, path: &Path) -> Extracted 
                 system.map(|dir| dir.join(r"ImmersiveControlPanel\SystemSettings.exe"))
             }
             "ms-screenclip:" => system.map(|dir| dir.join(r"System32\SnippingTool.exe")),
-            _ if display != path => Some(path.to_owned()),
+            _ if link.is_none() && display != path => Some(path.to_owned()),
             _ => None,
         };
         resource.map_or(Err(err), |p| {
@@ -244,6 +263,9 @@ fn extract_with_factory(factory: &IWICImagingFactory, path: &Path) -> Extracted 
     Extracted {
         name: display_name(display),
         png,
+        launch: link
+            .as_ref()
+            .and_then(|link| link_launch(link, resolved.as_deref()?, custom.is_some())),
     }
 }
 
@@ -256,10 +278,17 @@ fn shell_name(item: &IShellItem, kind: SIGDN) -> Option<String> {
     }
 }
 
-#[derive(serde::Serialize)]
+#[derive(Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LocalApp {
     name: String,
     target: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    args: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    working_dir: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    icon_source: Option<String>,
 }
 
 pub fn installed_apps(extra_dirs: &[PathBuf]) -> Result<Vec<LocalApp>> {
@@ -268,29 +297,29 @@ pub fn installed_apps(extra_dirs: &[PathBuf]) -> Result<Vec<LocalApp>> {
         SIGDN_FILESYSPATH,
     };
     let mut apps = Vec::new();
-    if let Ok(_apartment) = ComApartment::initialize() {
-        for id in [
-            FOLDERID_Desktop,
-            FOLDERID_PublicDesktop,
-            FOLDERID_Programs,
-            FOLDERID_CommonPrograms,
-        ] {
-            if let Ok(item) =
-                unsafe { SHGetKnownFolderItem::<IShellItem>(&id, KF_FLAG_DEFAULT, None) }
-            {
-                if let Some(path) = shell_name(&item, SIGDN_FILESYSPATH) {
-                    collect_shortcuts(Path::new(&path), 3, &mut apps);
-                }
+    // Portable roots can also contain Shell links, so COM spans the full scan.
+    let _apartment = ComApartment::initialize()?;
+    // Stable deduplication prefers Start Menu links on a metadata tie.
+    for id in [
+        FOLDERID_Programs,
+        FOLDERID_CommonPrograms,
+        FOLDERID_Desktop,
+        FOLDERID_PublicDesktop,
+    ] {
+        if let Ok(item) = unsafe { SHGetKnownFolderItem::<IShellItem>(&id, KF_FLAG_DEFAULT, None) }
+        {
+            if let Some(path) = shell_name(&item, SIGDN_FILESYSPATH) {
+                collect_shortcuts(Path::new(&path), 3, &mut apps);
             }
         }
-        if let Some(appdata) = std::env::var_os("APPDATA") {
-            let pinned = PathBuf::from(appdata)
-                .join(r"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar");
-            collect_shortcuts(&pinned, 1, &mut apps);
-        }
-        // Preserve any items already collected if the shell stops enumeration early.
-        let _ = collect_apps_folder(&mut apps);
     }
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        let pinned = PathBuf::from(appdata)
+            .join(r"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar");
+        collect_shortcuts(&pinned, 1, &mut apps);
+    }
+    // Preserve any items already collected if the shell stops enumeration early.
+    let _ = collect_apps_folder(&mut apps);
     collect_registry_apps(&mut apps);
     let mut seen_dirs = HashSet::new();
     for dir in default_portable_dirs()
@@ -342,13 +371,7 @@ fn collect_portable_root(root: &Path, apps: &mut Vec<LocalApp>) {
         };
         let path = entry.path();
         if kind.is_file() {
-            if extension(&path, "lnk") {
-                if let Some(target) = link_target(&path) {
-                    add_executable(apps, target, Some(display_name(&path)));
-                }
-            } else {
-                add_portable_executable(apps, path);
-            }
+            add_portable_file(apps, path);
         } else if kind.is_dir() && !skip_portable_dir(&path) {
             collect_portable_app_dir(&path, apps);
         }
@@ -365,28 +388,31 @@ fn collect_portable_app_dir(dir: &Path, apps: &mut Vec<LocalApp>) {
         };
         let path = entry.path();
         if kind.is_file() {
-            add_portable_executable(apps, path);
+            add_portable_file(apps, path);
         } else if kind.is_dir() && !skip_portable_dir(&path) {
             subdirs.push(path);
         }
     }
     // Only descend one extra level when the app folder itself has no direct GUI executable
     // (e.g. WeChat\Weixin\Weixin.exe), avoiding version/plugin/driver subfolders.
-    if apps.len() == before {
+    if apps[before..].iter().all(|app| app.icon_source.is_some()) {
         for sub in subdirs {
             let Ok(entries) = sub.read_dir() else {
                 continue;
             };
             for entry in entries.flatten() {
                 if entry.file_type().is_ok_and(|kind| kind.is_file()) {
-                    add_portable_executable(apps, entry.path());
+                    add_portable_file(apps, entry.path());
                 }
             }
         }
     }
 }
 
-fn add_portable_executable(apps: &mut Vec<LocalApp>, path: PathBuf) {
+fn add_portable_file(apps: &mut Vec<LocalApp>, path: PathBuf) {
+    if extension(&path, "lnk") {
+        return add_link(apps, &path);
+    }
     if !path.is_absolute() || !extension(&path, "exe") {
         return;
     }
@@ -515,9 +541,7 @@ fn collect_shortcuts(dir: &Path, depth: u8, apps: &mut Vec<LocalApp>) {
         if kind.is_dir() && depth > 0 {
             collect_shortcuts(&path, depth - 1, apps);
         } else if kind.is_file() && extension(&path, "lnk") {
-            if let Some(target) = link_target(&path) {
-                add_executable(apps, target, Some(display_name(&path)));
-            }
+            add_link(apps, &path);
         }
     }
 }
@@ -591,10 +615,42 @@ fn maintenance_name(value: &str) -> bool {
         || name.contains("uninstall")
         || name.contains("卸载")
         || name.contains("updater")
+        || name.contains("helper")
+        || name.contains("maintenance")
         || matches!(
             name.as_str(),
             "setup" | "setup.exe" | "msiexec" | "msiexec.exe" | "cmd.exe"
         )
+}
+
+fn add_link(apps: &mut Vec<LocalApp>, path: &Path) {
+    let launch =
+        load_link(path).and_then(|link| link_launch(&link, &target_of_link(&link)?, false));
+    let source = path.to_string_lossy().into_owned();
+    let mut app = LocalApp {
+        name: display_name(path),
+        ..Default::default()
+    };
+    if let Some(launch) = launch {
+        let target = Path::new(&launch.target);
+        if !target.is_file()
+            || !["exe", "bat", "cmd", "ps1", "vbs"]
+                .iter()
+                .any(|ext| extension(target, ext))
+        {
+            return;
+        }
+        app.target = launch.target;
+        app.args = launch.args;
+        app.working_dir = launch.working_dir;
+    } else {
+        if crate::launch::validate(&source, "", "").is_err() {
+            return;
+        }
+        app.target = source.clone();
+    }
+    app.icon_source = Some(source);
+    apps.push(app);
 }
 
 fn add_executable(apps: &mut Vec<LocalApp>, path: PathBuf, name: Option<String>) {
@@ -603,23 +659,28 @@ fn add_executable(apps: &mut Vec<LocalApp>, path: PathBuf, name: Option<String>)
         apps.push(LocalApp {
             name,
             target: path.to_string_lossy().into_owned(),
+            ..Default::default()
         });
     }
 }
 
 fn deduplicate_apps(mut apps: Vec<LocalApp>) -> Vec<LocalApp> {
-    let mut names = HashSet::new();
     let mut targets = HashSet::new();
     let mut exe_names = HashSet::new();
     // Process executable aliases first, including aliases for an already seen target.
     apps.sort_by_key(|app| {
-        !Path::new(&app.target).is_absolute() || !extension(Path::new(&app.target), "exe")
+        (
+            app.icon_source.is_none(),
+            app.working_dir.is_none(),
+            !Path::new(&app.target).is_absolute(),
+        )
     });
     apps.retain_mut(|app| {
         app.name = app.name.trim().to_owned();
         let path = Path::new(&app.target);
         if maintenance_name(&app.name)
-            || (path.is_absolute()
+            || (app.args.is_none()
+                && path.is_absolute()
                 && path
                     .file_name()
                     .is_some_and(|s| maintenance_name(&s.to_string_lossy())))
@@ -629,13 +690,13 @@ fn deduplicate_apps(mut apps: Vec<LocalApp>) -> Vec<LocalApp> {
         let name = app.name.to_lowercase();
         if path.is_absolute() && extension(path, "exe") {
             exe_names.insert(name.clone());
-        } else if exe_names.contains(&name) {
+        } else if !path.is_absolute() && exe_names.contains(&name) {
             return false;
         }
-        if names.contains(&name) || !targets.insert(app.target.replace('/', "\\").to_lowercase()) {
-            return false;
-        }
-        names.insert(name)
+        targets.insert(crate::config::target_key(
+            &app.target,
+            app.args.as_deref().unwrap_or_default(),
+        ))
     });
     apps.sort_by_cached_key(|app| (app.name.to_lowercase(), app.target.to_lowercase()));
     apps
@@ -667,7 +728,11 @@ fn collect_apps_folder(apps: &mut Vec<LocalApp>) -> Result<()> {
             if Path::new(&target).is_absolute() && extension(Path::new(&target), "exe") {
                 add_executable(apps, PathBuf::from(target), Some(name));
             } else {
-                apps.push(LocalApp { name, target });
+                apps.push(LocalApp {
+                    name,
+                    target,
+                    ..Default::default()
+                });
             }
         }
     }
@@ -705,12 +770,43 @@ fn target_of_link(link: &IShellLinkW) -> Option<PathBuf> {
     unsafe {
         link.GetPath(&mut target, ptr::null_mut(), 0).ok()?;
     }
-    let end = target.iter().position(|&c| c == 0)?;
-    (end > 0).then(|| PathBuf::from(OsString::from_wide(&target[..end])))
+    link_text(&target).map(PathBuf::from)
+}
+
+fn link_text(buffer: &[u16]) -> Option<String> {
+    let end = buffer.iter().position(|&ch| ch == 0)?;
+    let text = String::from_utf16(&buffer[..end]).ok()?;
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_owned())
 }
 
 fn link_target(path: &Path) -> Option<PathBuf> {
     target_of_link(&load_link(path)?)
+}
+
+fn link_launch(link: &IShellLinkW, target: &Path, custom_icon: bool) -> Option<LinkLaunch> {
+    if !target.is_absolute() || !target.exists() {
+        return None;
+    }
+    let target = target.to_str()?.to_owned();
+    let mut buffer = vec![0; 32768];
+    unsafe { link.GetArguments(&mut buffer).ok()? };
+    let args = link_text(&buffer);
+    buffer[0] = 0;
+    unsafe { link.GetWorkingDirectory(&mut buffer).ok()? };
+    let working_dir = link_text(&buffer);
+    crate::launch::validate(
+        &target,
+        working_dir.as_deref().unwrap_or_default(),
+        args.as_deref().unwrap_or_default(),
+    )
+    .ok()?;
+    Some(LinkLaunch {
+        target,
+        args,
+        working_dir,
+        custom_icon,
+    })
 }
 
 fn icon_of_link(link: &IShellLinkW, path: &Path) -> Option<(PathBuf, i32)> {
@@ -1195,8 +1291,31 @@ fn encode_rgba(width: u32, height: u32, pixels: &[u8]) -> Result<Vec<u8>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    pub(crate) fn save_link(
+        path: &Path,
+        target: &Path,
+        args: &str,
+        dir: &Path,
+        custom_icon: bool,
+    ) -> Result<()> {
+        let _apartment = ComApartment::initialize()?;
+        unsafe {
+            let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+            link.SetPath(PCWSTR(wide(target).as_ptr()))?;
+            link.SetArguments(PCWSTR(wide(args).as_ptr()))?;
+            link.SetWorkingDirectory(PCWSTR(wide(dir).as_ptr()))?;
+            if custom_icon {
+                let ico = Path::new(env!("CARGO_MANIFEST_DIR")).join("icons/icon.ico");
+                link.SetIconLocation(PCWSTR(wide(ico).as_ptr()), 0)?;
+            }
+            link.cast::<IPersistFile>()?
+                .Save(PCWSTR(wide(path).as_ptr()), true)?;
+        }
+        Ok(())
+    }
 
     fn sample_png(pixel: impl Fn(usize, usize) -> Pixel) -> Result<Vec<u8>> {
         let mut pixels = Vec::with_capacity(256 * 256 * 4);
@@ -1321,7 +1440,7 @@ mod tests {
     }
 
     #[test]
-    fn repair_worker_only_returns_a_replacement_for_automatic_tiny_icons() -> Result<()> {
+    fn blocking_repair_only_returns_a_replacement_for_automatic_tiny_icons() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let missing = dir.path().join("missing.exe");
         let tiny = sample_png(|x, y| {
@@ -1344,8 +1463,8 @@ mod tests {
             std::fs::write(&cache, data)?;
             jobs.push((id, custom, cache, missing.clone()));
         }
-        let worker = Worker::start()?;
-        let repairs = tauri::async_runtime::block_on(worker.repair_small_icons(jobs.clone()))?;
+        let assets = std::sync::RwLock::new(());
+        let repairs = repair_small_icons(jobs.clone(), &assets)?;
         assert_eq!(repairs.len(), 1);
         assert_eq!(repairs[0].0, repair_id);
         assert_eq!(icon_bounds(&repairs[0].1)?, (256, 256, 18, 18, 238, 238));
@@ -1356,7 +1475,7 @@ mod tests {
         let repaired_path = dir.path().join(format!("{repair_id}.png"));
         std::fs::write(&repaired_path, &repairs[0].1)?;
         let modified = std::fs::metadata(&repaired_path)?.modified()?;
-        let second = tauri::async_runtime::block_on(worker.repair_small_icons(jobs))?;
+        let second = repair_small_icons(jobs, &assets)?;
         assert!(second.is_empty());
         assert_eq!(std::fs::read(&repaired_path)?, repairs[0].1);
         assert_eq!(std::fs::metadata(&repaired_path)?.modified()?, modified);
@@ -1400,19 +1519,13 @@ mod tests {
         let exe = crate::launch::resolve_command("explorer.exe").expect("Windows Explorer");
         let native = native_icon(&factory, &exe, 0)?;
         assert!(icon_bounds(&native)?.0 > 0);
+        let plain = dir.path().join("plain.lnk");
+        save_link(&plain, &exe, "", dir.path(), false)?;
+        assert_eq!(extract_with_factory(&factory, &plain).png?, native);
         let expected = native_icon(&factory, &ico, 0)?;
         assert_eq!(icon_bounds(&expected)?.0, 256);
         let shortcut = dir.path().join("custom.lnk");
-        let path = wide(&shortcut);
-        let exe = wide(&exe);
-        let ico = wide(&ico);
-        unsafe {
-            let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
-            link.SetPath(PCWSTR(exe.as_ptr()))?;
-            link.SetIconLocation(PCWSTR(ico.as_ptr()), 0)?;
-            link.cast::<IPersistFile>()?
-                .Save(PCWSTR(path.as_ptr()), true)?;
-        }
+        save_link(&shortcut, &exe, "", dir.path(), true)?;
         assert_eq!(extract_with_factory(&factory, &shortcut).png?, expected);
         Ok(())
     }
@@ -1444,6 +1557,7 @@ mod tests {
                 .map(|(name, target)| LocalApp {
                     name: name.into(),
                     target: target.into(),
+                    ..Default::default()
                 })
                 .into(),
         );
@@ -1451,7 +1565,7 @@ mod tests {
             apps.iter()
                 .map(|app| (app.name.as_str(), app.target.as_str()))
                 .collect::<Vec<_>>(),
-            [entries[6], entries[5], entries[1]]
+            [entries[6], entries[4], entries[1]]
         );
     }
 
@@ -1472,10 +1586,12 @@ mod tests {
             LocalApp {
                 name: "Editor".into(),
                 target: r"D:\Editor\UNINS000.exe".into(),
+                ..Default::default()
             },
             LocalApp {
                 name: "卸载编辑器".into(),
                 target: r"D:\Editor\Editor.exe".into(),
+                ..Default::default()
             },
         ]);
         assert!(apps.is_empty());
@@ -1500,14 +1616,147 @@ mod tests {
     }
 
     #[test]
+    fn discovery_keeps_script_and_host_launch_metadata() -> Result<()> {
+        let _apartment = ComApartment::initialize()?;
+        let root = tempfile::tempdir()?;
+        let dir = root.path();
+        for file in [
+            "task.ps1",
+            "task.bat",
+            "task.cmd",
+            "task.vbs",
+            "cmd.exe",
+            "notes.txt",
+        ] {
+            let target = dir.join(file);
+            std::fs::write(&target, [])?;
+            save_link(
+                &dir.join(format!("Launch {file}.lnk")),
+                &target,
+                "  /c  task  ",
+                dir,
+                false,
+            )?;
+        }
+        save_link(
+            &dir.join("Tool Helper.lnk"),
+            &dir.join("cmd.exe"),
+            "/c help",
+            dir,
+            false,
+        )?;
+        let folder = dir.join("folder.exe");
+        std::fs::create_dir(&folder)?;
+        save_link(&dir.join("Folder.lnk"), &folder, "", dir, false)?;
+        let mut apps = Vec::new();
+        collect_shortcuts(dir, 0, &mut apps);
+        let apps = deduplicate_apps(apps);
+        assert_eq!(apps.len(), 5);
+        for app in apps {
+            let file = app.name.strip_prefix("Launch ").unwrap();
+            assert_ne!(file, "notes.txt");
+            assert_eq!(
+                std::fs::canonicalize(app.target)?,
+                dir.join(file).canonicalize()?
+            );
+            assert_eq!(app.args.as_deref(), Some("/c  task"));
+            assert_eq!(
+                std::fs::canonicalize(app.working_dir.unwrap())?,
+                dir.canonicalize()?
+            );
+            assert_eq!(
+                PathBuf::from(app.icon_source.unwrap()),
+                dir.join(format!("{}.lnk", app.name))
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn discovery_falls_back_to_link_without_stale_launch_metadata() -> Result<()> {
+        let _apartment = ComApartment::initialize()?;
+        let root = tempfile::tempdir()?;
+        let dir = root.path();
+        let link = dir.join("Virtual.lnk");
+        save_link(&link, &dir.join("missing.exe"), "--profile", dir, true)?;
+        let mut apps = Vec::new();
+        collect_shortcuts(dir, 0, &mut apps);
+        assert_eq!(apps.len(), 1);
+        let app = &apps[0];
+        assert_eq!(Path::new(&app.target), link);
+        assert_eq!(app.icon_source.as_ref(), Some(&app.target));
+        assert!(app.args.is_none() && app.working_dir.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn discovery_keeps_same_name_instances_and_prefers_richer_duplicates() {
+        let entry = |args: &str| LocalApp {
+            name: "Player".into(),
+            target: "C:/Apps/Player.exe".into(),
+            args: (!args.is_empty()).then(|| args.into()),
+            ..Default::default()
+        };
+        let apps = deduplicate_apps(vec![
+            entry(""),
+            entry("--vm 1"),
+            entry("--vm 2"),
+            LocalApp {
+                target: r"c:\apps\PLAYER.exe".into(),
+                icon_source: Some("Player.lnk".into()),
+                working_dir: Some("C:/Apps".into()),
+                ..entry("--vm  1")
+            },
+        ]);
+        assert_eq!(apps.len(), 3);
+        assert!(apps.iter().any(|app| app.args.is_none()));
+        assert!(apps.iter().any(|app| app.args.as_deref() == Some("--vm 2")));
+        assert!(apps
+            .iter()
+            .any(|app| app.icon_source.is_some() && app.working_dir.is_some()));
+    }
+
+    #[test]
+    fn discovery_resolves_portable_links_after_shell_enumeration() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let portable = root.path().join("portable");
+        std::fs::create_dir(&portable)?;
+        let target = root.path().join("RayDockLinkTarget.exe");
+        std::fs::write(&target, [])?;
+        {
+            let _apartment = ComApartment::initialize()?;
+            let file = wide(portable.join("RayDockLinkTest.lnk"));
+            let path = wide(&target);
+            unsafe {
+                let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+                link.SetPath(PCWSTR(path.as_ptr()))?;
+                link.cast::<IPersistFile>()?
+                    .Save(PCWSTR(file.as_ptr()), true)?;
+            }
+        }
+        let apps = installed_apps(&[portable])?;
+        let expected = std::fs::canonicalize(&target)?;
+        assert!(apps.iter().any(|app| {
+            app.name == "RayDockLinkTest"
+                && std::fs::canonicalize(&app.target).ok().as_deref() == Some(expected.as_path())
+        }));
+        Ok(())
+    }
+
+    #[test]
     fn apps_folder_returns_sorted_unique_launch_targets() -> Result<()> {
         let apps = installed_apps(&[])?;
         assert!(!apps.is_empty());
         let mut seen = std::collections::HashSet::new();
         for app in &apps {
             assert!(!app.name.trim().is_empty());
-            assert!(seen.insert(app.target.to_lowercase()));
-            crate::launch::validate(&app.target, "", "")?;
+            let args = app.args.as_deref().unwrap_or_default();
+            assert!(seen.insert(crate::config::target_key(&app.target, args)));
+            crate::launch::validate(
+                &app.target,
+                app.working_dir.as_deref().unwrap_or_default(),
+                args,
+            )?;
         }
         assert!(apps
             .windows(2)

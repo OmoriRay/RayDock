@@ -3,7 +3,7 @@ use super::{
     positioning::{self, Layer, Placement},
 };
 use crate::{
-    app::State,
+    app::{Interaction, State},
     config::{Result, Settings, ZOrder},
 };
 use std::{
@@ -12,7 +12,7 @@ use std::{
 };
 use tauri::{AppHandle, Emitter, Manager};
 use windows::Win32::{
-    Foundation::{HWND, POINT},
+    Foundation::{HWND, POINT, RECT},
     UI::{
         Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON, VK_RBUTTON},
         WindowsAndMessaging::{
@@ -23,6 +23,37 @@ use windows::Win32::{
 
 const UNSUPPRESS_DELAY: Duration = Duration::from_millis(220);
 const TASKBAR_CLICK_COOLDOWN: Duration = Duration::from_millis(600);
+const COVERAGE_INTERVAL: Duration = Duration::from_millis(128);
+
+struct Coverage {
+    sampled: Instant,
+    foreground: isize,
+    dock: RECT,
+    covered: bool,
+    top: Option<(isize, RECT)>,
+}
+
+impl Coverage {
+    fn current(&self, now: Instant, foreground: HWND, dock: RECT) -> bool {
+        now.duration_since(self.sampled) < COVERAGE_INTERVAL
+            && self.foreground == foreground.0 as isize
+            && self.dock == dock
+    }
+
+    fn sample(now: Instant, foreground: HWND, hwnd: HWND, dock: RECT) -> Result<Self> {
+        let apps = fullscreen::visible_apps(hwnd)?;
+        Ok(Self {
+            sampled: now,
+            foreground: foreground.0 as isize,
+            dock,
+            covered: apps
+                .iter()
+                .any(|&(_, bounds)| positioning::intersects(bounds, dock)),
+            top: fullscreen::top_app(&apps, dock)
+                .map(|(window, bounds)| (window.0 as isize, bounds)),
+        })
+    }
+}
 
 #[derive(Default)]
 struct TaskbarClick {
@@ -143,10 +174,22 @@ struct Controller {
     refresh: Instant,
     auto_hide: AutoHide,
     fullscreen: Unsuppress,
+    coverage: Option<Coverage>,
     taskbar_click: TaskbarClick,
     drag_escape: bool,
+    promoted: bool,
     applied: Option<Placement>,
     reveal_until: Option<Instant>,
+}
+
+fn placement_paused(interaction: &Interaction, applied: &mut Option<Placement>) -> bool {
+    if interaction.menu.load(Ordering::Acquire) || interaction.moving.load(Ordering::Acquire) {
+        return true;
+    }
+    if interaction.position_dirty.swap(false, Ordering::Relaxed) {
+        *applied = None;
+    }
+    false
 }
 
 impl Controller {
@@ -155,15 +198,8 @@ impl Controller {
             return Ok(false);
         };
         let state = app.state::<State>();
-        if state.interaction.moving.load(Ordering::Acquire) {
+        if placement_paused(&state.interaction, &mut self.applied) {
             return Ok(true);
-        }
-        if state
-            .interaction
-            .position_dirty
-            .swap(false, Ordering::Relaxed)
-        {
-            self.applied = None;
         }
         let hwnd = HWND(dock.hwnd()?.0);
         let now = Instant::now();
@@ -187,13 +223,23 @@ impl Controller {
         let foreground = unsafe { GetForegroundWindow() };
         let kind = fullscreen::classify(foreground, hwnd);
         let persistent_smart = !settings.auto_hide && settings.z_order == ZOrder::SmartAvoid;
-        let apps = if settings.z_order == ZOrder::SmartAvoid || settings.fullscreen_suppress {
-            fullscreen::visible_apps(hwnd)?
-        } else {
-            Vec::new()
-        };
         let dock_on_monitor = positioning::intersection(layout.visible, monitor.bounds);
-        let local_app = fullscreen::top_app(&apps, dock_on_monitor);
+        if settings.z_order == ZOrder::SmartAvoid || settings.fullscreen_suppress {
+            if self
+                .coverage
+                .as_ref()
+                .is_none_or(|c| !c.current(now, foreground, dock_on_monitor))
+            {
+                self.coverage = Some(Coverage::sample(now, foreground, hwnd, dock_on_monitor)?);
+            }
+        } else {
+            self.coverage = None;
+        }
+        let local_app = self
+            .coverage
+            .as_ref()
+            .and_then(|c| c.top)
+            .map(|(window, bounds)| (HWND(window as *mut _), bounds));
         let suppressed = settings.fullscreen_suppress
             && local_app.is_some_and(|(window, bounds)| {
                 fullscreen::suppressed(window, bounds, monitor.bounds)
@@ -213,9 +259,7 @@ impl Controller {
             self.fullscreen = Unsuppress::default();
             suppressed
         };
-        let mut dock_covered = apps
-            .iter()
-            .any(|&(_, bounds)| positioning::intersects(bounds, dock_on_monitor));
+        let mut dock_covered = self.coverage.as_ref().is_some_and(|c| c.covered);
         if persistent_smart && !dock_covered {
             if let Some(window) = app.get_webview_window("settings") {
                 if let Foreground::App(bounds) = fullscreen::classify(HWND(window.hwnd()?.0), hwnd)
@@ -223,13 +267,6 @@ impl Controller {
                     dock_covered = positioning::intersects(bounds, dock_on_monitor);
                 }
             }
-        }
-        let mut layer = Layer::for_dock(settings, kind, dock_covered, fullscreen);
-        if settings.auto_hide
-            && settings.z_order != ZOrder::AlwaysOnTop
-            && foreground != unsafe { GetForegroundWindow() }
-        {
-            layer = Layer::Normal;
         }
         if state.reveal.swap(false, Ordering::Relaxed) {
             self.reveal_until = Some(now + Duration::from_millis(1500));
@@ -243,13 +280,44 @@ impl Controller {
                 || state.interaction.reordering.load(Ordering::Relaxed),
             &snapshot,
         )?;
+        let mut layer = Layer::for_dock(settings, kind, dock_covered, fullscreen);
+        if settings.auto_hide && settings.z_order != ZOrder::AlwaysOnTop {
+            let drawer = if drawer_open && settings.z_order == ZOrder::DesktopOnly {
+                app.get_webview_window("group-drawer")
+                    .map(|w| w.hwnd())
+                    .transpose()?
+                    .map(|h| HWND(h.0))
+            } else {
+                None
+            };
+            layer = activation_layer(layer, foreground, unsafe { GetForegroundWindow() }, drawer);
+        }
         let escape = state.interaction.reordering.load(Ordering::Acquire)
             && unsafe { GetAsyncKeyState(VK_ESCAPE.0.into()) < 0 };
         if escape && !self.drag_escape {
             dock.emit("cancel-dock-drag", ())?;
         }
         self.drag_escape = escape;
-        let interacting = state.interaction.active() || reveal || drawer_open;
+        let active = state.interaction.active();
+        let focusable = settings.z_order != ZOrder::DesktopOnly && layer != Layer::Bottom;
+        let hover_left = {
+            let mut hit_test = state.dock_hit.lock().expect("Dock hit test");
+            hit_test.resting_bounds = layout.visible;
+            let left = hit_test.refresh(hwnd, cursor, active, in_drawer)?;
+            layer = hover_layer(
+                settings,
+                layer,
+                fullscreen,
+                &mut self.promoted,
+                active || drawer_open,
+                || hit_test.genuine_hover(hwnd, cursor),
+            );
+            left
+        };
+        if hover_left {
+            dock.emit("dock-hover-leave", ())?;
+        }
+        let interacting = active || reveal || drawer_open;
         let visible = self.auto_hide.visible(
             now,
             settings,
@@ -266,7 +334,7 @@ impl Controller {
             bounds: layout.bounds,
             visible,
             layer,
-            focusable: settings.z_order != ZOrder::DesktopOnly && layer != Layer::Bottom,
+            focusable,
         };
         if drawer_open {
             let mut actual = Default::default();
@@ -277,14 +345,6 @@ impl Controller {
                 crate::group_drawer::update_dock(app, None)?;
                 self.applied = None;
             }
-        }
-        let hover_left = {
-            let mut hit_test = state.dock_hit.lock().expect("Dock hit test");
-            hit_test.resting_bounds = layout.visible;
-            hit_test.refresh(hwnd, cursor, state.interaction.active(), in_drawer)?
-        };
-        if hover_left {
-            dock.emit("dock-hover-leave", ())?;
         }
         next.apply(hwnd, self.applied)?;
         crate::group_drawer::update_dock(
@@ -303,14 +363,52 @@ impl Controller {
     }
 }
 
+fn hover_layer(
+    settings: &Settings,
+    base: Layer,
+    fullscreen: bool,
+    promoted: &mut bool,
+    interacting: bool,
+    hovered: impl FnOnce() -> bool,
+) -> Layer {
+    // Interactions can extend a genuine hover, never initiate one.
+    *promoted = !settings.auto_hide
+        && settings.z_order == ZOrder::SmartAvoid
+        && !fullscreen
+        && base == Layer::Bottom
+        && ((*promoted && interacting) || hovered());
+    if *promoted {
+        Layer::Topmost
+    } else {
+        base
+    }
+}
+
+fn activation_layer(
+    layer: Layer,
+    sampled: HWND,
+    current: HWND,
+    active_drawer: Option<HWND>,
+) -> Layer {
+    if active_drawer == Some(current) {
+        Layer::Topmost
+    } else if sampled != current {
+        Layer::Normal
+    } else {
+        layer
+    }
+}
+
 pub fn start(app: AppHandle) -> Result<()> {
     let mut controller = Controller {
         monitors: positioning::monitors()?,
         refresh: Instant::now() + Duration::from_millis(750),
         auto_hide: AutoHide::default(),
         fullscreen: Unsuppress::default(),
+        coverage: None,
         taskbar_click: TaskbarClick::default(),
         drag_escape: false,
+        promoted: false,
         applied: None,
         reveal_until: None,
     };
@@ -357,6 +455,125 @@ pub fn start(app: AppHandle) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn menu_defers_placement_and_preserves_pending_refresh() {
+        let interaction = Interaction::default();
+        let mut applied = Some(Placement {
+            bounds: RECT::default(),
+            visible: true,
+            layer: Layer::Bottom,
+            focusable: false,
+        });
+        interaction.menu.store(true, Ordering::Relaxed);
+        interaction.position_dirty.store(true, Ordering::Relaxed);
+        assert!(placement_paused(&interaction, &mut applied));
+        assert!(applied.is_some());
+        assert!(interaction.position_dirty.load(Ordering::Relaxed));
+        interaction.menu.store(false, Ordering::Release);
+        assert!(!placement_paused(&interaction, &mut applied));
+        assert!(applied.is_none());
+        assert!(!interaction.position_dirty.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn covered_dock_promotes_only_from_genuine_smart_hover() {
+        let mut promoted = false;
+        let mut sample = |z_order, fullscreen, hovered, interacting| {
+            let settings = Settings {
+                auto_hide: false,
+                z_order,
+                ..Settings::default()
+            };
+            let base = Layer::for_dock(
+                &settings,
+                Foreground::App(RECT::default()),
+                true,
+                fullscreen,
+            );
+            hover_layer(
+                &settings,
+                base,
+                fullscreen,
+                &mut promoted,
+                interacting,
+                || hovered,
+            )
+        };
+        let smart = ZOrder::SmartAvoid;
+        assert_eq!(sample(smart, false, false, false), Layer::Bottom);
+        assert_eq!(sample(smart, false, false, true), Layer::Bottom);
+        assert_eq!(sample(smart, false, true, false), Layer::Topmost);
+        assert_eq!(sample(smart, false, false, true), Layer::Topmost);
+        assert_eq!(sample(smart, false, false, false), Layer::Bottom);
+        assert_eq!(sample(smart, false, true, false), Layer::Topmost);
+        assert_eq!(sample(smart, true, true, true), Layer::Bottom);
+        assert_eq!(sample(smart, false, false, true), Layer::Bottom);
+        assert_eq!(
+            sample(ZOrder::DesktopOnly, false, true, false),
+            Layer::Bottom
+        );
+    }
+
+    #[test]
+    fn coverage_expires_on_time_focus_or_dock_move() {
+        let start = Instant::now();
+        let dock = RECT::default();
+        let window = HWND(1 as *mut _);
+        let cached = Coverage {
+            sampled: start,
+            foreground: 1,
+            dock,
+            covered: false,
+            top: None,
+        };
+        assert!(cached.current(start + Duration::from_millis(96), window, dock));
+        assert!(!cached.current(start + COVERAGE_INTERVAL, window, dock));
+        assert!(!cached.current(start, HWND::default(), dock));
+        assert!(!cached.current(start, window, RECT { left: 1, ..dock }));
+    }
+
+    #[test]
+    fn desktop_only_activation_keeps_only_the_live_drawer_and_yields_to_fullscreen() {
+        let settings = Settings {
+            auto_hide: true,
+            z_order: ZOrder::DesktopOnly,
+            ..Settings::default()
+        };
+        let drawer = HWND(1 as *mut _);
+        let other = HWND(2 as *mut _);
+        let base = Layer::for_dock(&settings, Foreground::App(RECT::default()), false, false);
+        assert_eq!(activation_layer(base, drawer, drawer, None), Layer::Normal);
+        assert_eq!(
+            activation_layer(base, other, other, Some(drawer)),
+            Layer::Normal
+        );
+        assert_eq!(
+            activation_layer(Layer::Topmost, drawer, other, Some(drawer)),
+            Layer::Normal
+        );
+        let mut hide = AutoHide::default();
+        for sampled in [drawer, other] {
+            let layer = activation_layer(base, sampled, drawer, Some(drawer));
+            for fullscreen in [false, true] {
+                assert_eq!(
+                    hide.visible(
+                        Instant::now(),
+                        &settings,
+                        Input {
+                            fullscreen,
+                            layer,
+                            interacting: true,
+                            in_edge: false,
+                            in_dock: false,
+                            edge_blocked: false,
+                        }
+                    ),
+                    !fullscreen
+                );
+            }
+        }
+    }
 
     #[test]
     fn fullscreen_unsuppression_waits_220_ms_between_apps_when_coverage_remains() {

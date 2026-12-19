@@ -228,6 +228,9 @@ html[data-window="settings"] .ios-select:focus-visible { outline: none; box-shad
 .ios-option-check { flex: none; margin-left: auto; color: var(--ios-accent); stroke-width: 2.5; }
 html[data-window="settings"] :is(.inline-field,.library-tools,.search-box,.assign-icon,.form-actions) { display: flex; align-items: center; gap: 8px; }
 html[data-window="settings"] .inline-field input { flex: 1; }
+html[data-window="settings"] .shortcut-target,
+html[data-window="settings"] .shortcut-target .inline-field { flex-wrap: wrap; }
+html[data-window="settings"] .shortcut-target input { flex-basis: 180px; }
 html[data-window="settings"] .library-folder { margin-bottom: 12px; }
 html[data-window="settings"] .library-folder summary { width: fit-content; cursor: pointer; color: var(--muted); font-size: 13px; }
 html[data-window="settings"] .library-folder form { margin-top: 8px; }
@@ -250,7 +253,7 @@ html[data-window="settings"] .icon-tile .icon-skeleton { width: 42px; height: 42
 html[data-window="settings"] .icon-tile .icon-name { max-width: 100%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 11px; margin-top: 6px; }
 html[data-window="settings"] .empty-library { display: grid; justify-items: center; gap: 4px; text-align: center; padding: 32px 12px; color: var(--muted); }
 html[data-window="settings"] .empty-library svg { width: 25px; height: 25px; }
-html[data-window="settings"] .assign-icon { padding: 10px; margin-bottom: 12px; }
+html[data-window="settings"] .assign-icon { padding: 10px; margin: 0 24px 12px; }
 html[data-window="settings"] .assign-icon img { width: 36px; height: 36px; object-fit: contain; }
 html[data-window="settings"] .assign-icon .field { flex: 1; display: grid; gap: 3px; }
 html[data-window="settings"] .editor-form > * + * { border-top: 1px solid var(--line); }
@@ -310,6 +313,7 @@ html[data-window="settings"] .preview-rail .demo-icon { transition: border-radiu
   html[data-window="settings"] .sidebar { padding-inline: 9px; }
   html[data-window="settings"] .titlebar { padding-inline-start: 16px; gap: 6px; }
   html[data-window="settings"] .settings-main { padding-inline: 16px; }
+  html[data-window="settings"] .assign-icon { margin-inline: 16px; }
   html[data-window="settings"] .ios-segmented label span { padding-inline: 7px; }
   html[data-window="settings"] .group-card { padding-inline: 12px; }
 }

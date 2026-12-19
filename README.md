@@ -12,7 +12,7 @@ RayDock 是一款轻量、便携的 Windows 10/11 桌面悬浮 Dock，基于 Rus
 
 ## 下载与使用
 
-1. 从 [GitHub Releases](https://github.com/OmoriRay/RayDock/releases) 下载 `RayDock-v0.1.94.exe`。
+1. 从 [GitHub Releases](https://github.com/OmoriRay/RayDock/releases) 下载 `RayDock-v0.1.95.exe`。
 2. 将 EXE 放到任意有写入权限的文件夹，双击运行。
 3. 配置、图标和字体会保存在 EXE 同目录的 `data/` 中。搬迁时请将整个目录一起移动。
 

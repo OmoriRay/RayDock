@@ -4,7 +4,7 @@ import { IosSegmented, OverlayScrollbar } from "./SettingsUi";
 import { errorText, imageSource, send } from "./model";
 import type { Item } from "./model";
 import {
-  addScanDir, filterApps, localTargetKey, removeScanDir, reserveLocalTarget,
+  addScanDir, filterApps, localAppPreview, localTargetKey, removeScanDir, reserveLocalTarget,
   scanDirLabel, scanDirsCacheKey, systemApps,
 } from "./localApps";
 import type { LocalApp } from "./localApps";
@@ -80,7 +80,7 @@ export function LocalAppPicker({ items, scanDirs, onChangeScanDirs, add, close, 
   }
 
   const entries = filterApps(tab === "system" ? systemApps(terminal) : installed ?? [], query);
-  const existing = new Set(items.flatMap(item => item.kind === "shortcut" ? [localTargetKey(item.path)] : []));
+  const existing = new Set(items.flatMap(item => item.kind === "shortcut" ? [localTargetKey(item.path, item.args)] : []));
   function pick(entry: LocalApp, key: string) {
     if (busy || !reserveLocalTarget(key, existing, pending.current)) return;
     const release = () => { pending.current.delete(key); };
@@ -119,11 +119,11 @@ export function LocalAppPicker({ items, scanDirs, onChangeScanDirs, add, close, 
     {(message || error) && <div role="alert">{message || error} {error && tab === "installed" && <button className="text-button" onClick={refresh}>重试</button>}</div>}
     <OverlayScrollbar key={tab}>
       {entries.map(entry => {
-        const key = localTargetKey(entry.target);
+        const key = localTargetKey(entry.target, entry.args);
         const added = existing.has(key);
         const disabled = added || busy || pending.current.has(key);
-        return <div className="local-app-row" key={entry.target}>
-          <span className="shortcut-thumb"><Glyph name="box" /><img src={imageSource("preview/" + entry.target)} loading="lazy" alt=""
+        return <div className="local-app-row" key={key}>
+          <span className="shortcut-thumb"><Glyph name="box" /><img src={imageSource(localAppPreview(entry))} loading="lazy" alt=""
             onLoad={event => { event.currentTarget.style.opacity = "1"; }} onError={event => { event.currentTarget.style.opacity = "0"; }} /></span>
           <span className="local-app-label"><strong>{entry.name}</strong><small title={entry.target}>{entry.subtitle ?? entry.target}</small></span>
           <button className="secondary" disabled={disabled} aria-disabled={disabled} data-added={added} onClick={() => pick(entry, key)}

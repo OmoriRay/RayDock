@@ -3,6 +3,7 @@
   "windows": ["group-drawer"],
   "permissions": [
     "core:event:allow-listen", "core:event:allow-unlisten", "allow-snapshot", "allow-drawer-view",
+    "allow-register-flush", "allow-finish-flush",
     "allow-drag-session", "allow-drag-surface", "allow-move-shortcut", "allow-reorder-items", "allow-remove-dragged-item", "allow-dock-menu", "allow-launch-item", "allow-show-editor", "allow-drawer-activity", "allow-close-drawer", "allow-finish-drawer-close", "allow-pick-group-files"
   ]
 }

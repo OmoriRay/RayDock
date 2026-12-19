@@ -8,7 +8,8 @@ use windows::{
     core::{w, PCWSTR},
     Win32::{
         Foundation::{
-            GetLastError, SetLastError, ERROR_CANCELLED, ERROR_ELEVATION_REQUIRED, ERROR_SUCCESS,
+            GetLastError, SetLastError, ERROR_CANCELLED, ERROR_DIRECTORY, ERROR_ELEVATION_REQUIRED,
+            ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS,
         },
         UI::{
             Shell::{
@@ -126,11 +127,14 @@ pub fn can_elevate(path: &str) -> bool {
     )
 }
 
-pub fn open_target_location(item: &Shortcut) -> Result<()> {
-    let command = resolve_command(&item.path);
-    let path = command.as_deref().unwrap_or_else(|| Path::new(&item.path));
-    if !path.is_absolute() || item.path.contains('"') || !path.try_exists()? {
+pub fn open_target_location(target: &str) -> Result<()> {
+    let command = resolve_command(target);
+    let path = command.as_deref().unwrap_or_else(|| Path::new(target));
+    if !path.is_absolute() || target.contains('"') || target.contains('\0') {
         return Err("无法在文件资源管理器中定位此目标。".into());
+    }
+    if !path.try_exists()? {
+        return Err("目标文件或文件夹不存在，请检查路径。".into());
     }
     Command::new("explorer.exe")
         .raw_arg(format!(r#"/select,"{}""#, path.display()))
@@ -197,8 +201,11 @@ pub fn empty_bin(owner: isize) -> Result<()> {
     Ok(())
 }
 
+const MISSING_TARGET: &str = "目标文件或目录不存在，可能已被移动或删除。";
+
 fn execute_path(path: &Path, args: &str, directory: Option<&Path>, verb: PCWSTR) -> Result<()> {
     let _apartment = ComApartment::initialize()?;
+    let local = path.is_absolute();
     let path = wide(path);
     let args = (!args.is_empty()).then(|| wide(args));
     let directory = directory.map(wide);
@@ -216,11 +223,14 @@ fn execute_path(path: &Path, args: &str, directory: Option<&Path>, verb: PCWSTR)
         );
         if result.0 as isize <= 32 {
             let error = GetLastError();
-            if error == ERROR_CANCELLED {
-                return Ok(());
-            }
             if error != ERROR_SUCCESS {
-                return Err(windows::core::Error::from_hresult(error.to_hresult()).into());
+                return shell_result(
+                    Err(windows::core::Error::from_hresult(error.to_hresult())),
+                    local,
+                );
+            }
+            if local && matches!(result.0 as isize, 2 | 3) {
+                return Err(MISSING_TARGET.into());
             }
             return Err(format!("无法启动目标（Shell 错误 {}）。", result.0 as isize).into());
         }
@@ -247,8 +257,11 @@ pub fn launch(item: &Shortcut) -> Result<()> {
             Err(err) if err.raw_os_error() == Some(ERROR_ELEVATION_REQUIRED.0 as i32) => {
                 launch_via_shell(item, Some(directory), w!("runas"))
             }
-            Err(err) if err.kind() == ErrorKind::NotFound && !file.try_exists()? => {
-                Err("找不到目标，请在快捷方式菜单中选择“重新定位目标”。".into())
+            Err(err)
+                if err.kind() == ErrorKind::NotFound
+                    || err.raw_os_error() == Some(ERROR_DIRECTORY.0 as i32) =>
+            {
+                Err(MISSING_TARGET.into())
             }
             Err(err) => Err(err.into()),
         };
@@ -257,7 +270,7 @@ pub fn launch(item: &Shortcut) -> Result<()> {
         return shell_execute(item, working_dir, w!("open"));
     }
     if kind != Target::Url && !file.try_exists()? {
-        return Err("找不到目标，请在快捷方式菜单中选择“重新定位目标”。".into());
+        return Err(MISSING_TARGET.into());
     }
     launch_via_shell(item, working_dir, PCWSTR::null())
 }
@@ -282,15 +295,65 @@ fn launch_via_shell(item: &Shortcut, directory: Option<&Path>, verb: PCWSTR) -> 
         ..Default::default()
     };
     let _apartment = ComApartment::initialize()?;
-    unsafe {
-        ShellExecuteExW(&mut info)?;
+    shell_result(
+        unsafe { ShellExecuteExW(&mut info) },
+        Path::new(&item.path).is_absolute(),
+    )
+}
+
+fn shell_result(result: windows::core::Result<()>, local: bool) -> Result<()> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(err) if err.code() == ERROR_CANCELLED.to_hresult() => Ok(()),
+        Err(err)
+            if local
+                && [ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_DIRECTORY]
+                    .iter()
+                    .any(|code| err.code() == code.to_hresult()) =>
+        {
+            Err(MISSING_TARGET.into())
+        }
+        Err(err) => Err(err.into()),
     }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deleted_executable_and_parent_report_a_missing_target() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        for path in [
+            dir.path().join("missing.exe"),
+            dir.path().join("gone/app.exe"),
+        ] {
+            let item = serde_json::from_value(serde_json::json!({
+                "name": "Missing", "path": path, "workingDir": "", "args": ""
+            }))?;
+            assert_eq!(launch(&item).unwrap_err().to_string(), MISSING_TARGET);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn shell_cancellation_is_silent_but_other_failures_propagate() {
+        let failure = |code: windows::Win32::Foundation::WIN32_ERROR| {
+            Err(windows::core::Error::from_hresult(code.to_hresult()))
+        };
+        assert!(shell_result(failure(ERROR_CANCELLED), true).is_ok());
+        assert!(shell_result(failure(ERROR_ELEVATION_REQUIRED), true).is_err());
+        for code in [ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_DIRECTORY] {
+            assert_eq!(
+                shell_result(failure(code), true).unwrap_err().to_string(),
+                MISSING_TARGET
+            );
+            assert_ne!(
+                shell_result(failure(code), false).unwrap_err().to_string(),
+                MISSING_TARGET
+            );
+        }
+    }
 
     #[test]
     fn classifies_shell_shortcuts_urls_and_executable_parents() -> Result<()> {

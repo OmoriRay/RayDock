@@ -1,5 +1,18 @@
 export const customCssLimit = 65_536;
 
+export function scopeCustomCss(value: string) {
+  const scoped = scopeDockCss(value, '[data-ray-dock="true"]');
+  if (!scoped) return "";
+  // Let the browser reject bad tokens that change how the generated scope parses.
+  try {
+    new CSSStyleSheet().insertRule(scoped);
+    return scoped;
+  } catch (error) {
+    if (error instanceof DOMException && error.name === "SyntaxError") return "";
+    throw error;
+  }
+}
+
 // Match CSS escapes, including the optional whitespace after a hex escape.
 const name = /(?:[\w\u0080-\uffff-]|\\(?:[0-9a-f]{1,6}[ \t\n]?|[^\n]))+/iy;
 const escape = /\\(?:[0-9a-f]{1,6}[ \t\n]?|[\s\S])/iy;

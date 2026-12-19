@@ -28,8 +28,8 @@ test("all registered app commands have generated permissions and capability refe
   }
 });
 
-test("Dock and Settings can read their startup state and back up only from Settings", () => {
-  for (const id of ["dock", "settings"]) {
+test("all writing windows can flush on exit and only Settings can back up", () => {
+  for (const id of ["dock", "settings", "group-drawer"]) {
     const capability = capabilities[id];
     assert.ok(capability.windows.includes(id));
     for (const permission of ["allow-snapshot", "allow-register-flush", "allow-finish-flush",

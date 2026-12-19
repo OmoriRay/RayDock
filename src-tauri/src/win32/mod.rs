@@ -2,6 +2,7 @@ pub mod autohide;
 pub mod dock_hit;
 pub mod file_drop;
 mod fullscreen;
+pub mod menu_owner;
 pub mod positioning;
 pub mod webview;
 

@@ -1,4 +1,5 @@
-export type LocalApp = { name: string; target: string; subtitle?: string; aliases?: string };
+import type { LocalApp } from "./model";
+export type { LocalApp } from "./model";
 
 export function systemApps(terminal: string): LocalApp[] {
   const entries = [
@@ -29,8 +30,12 @@ export function filterApps(apps: LocalApp[], query: string) {
   });
 }
 
-export function localTargetKey(target: string) {
-  return target.trim().replaceAll("/", "\\").toLowerCase();
+export function localAppPreview(entry: LocalApp) {
+  return "preview/" + (entry.iconSource || entry.target);
+}
+
+export function localTargetKey(target: string, args = "") {
+  return JSON.stringify([target.trim().replaceAll("/", "\\").toLowerCase(), args.trim().replace(/\s+/g, " ")]);
 }
 
 export function reserveLocalTarget(key: string, existing: ReadonlySet<string>, pending: Set<string>) {

@@ -50,7 +50,13 @@ fn placement(saved: Option<Bounds>, screens: &[Monitor], config: &WindowConfig) 
                 (area, m)
             })
             .max_by_key(|(area, _)| *area);
-        if best.is_some_and(|(area, m)| area > 0 && usable(b, m.dpi, config)) {
+        let title_visible = screens.iter().any(|m| {
+            let r = intersection(rect, m.work);
+            r.top == b.y
+                && r.right.saturating_sub(r.left) >= 120
+                && r.bottom.saturating_sub(r.top) >= 32
+        });
+        if title_visible && best.is_some_and(|(_, m)| usable(b, m.dpi, config)) {
             return Ok(b);
         }
     }
@@ -171,7 +177,11 @@ mod tests {
         assert_eq!(placement(None, &screens, &config)?, fallback);
         assert_eq!(placement(Some(exact), &screens, &config)?, exact);
         assert_eq!(placement(Some(exact), &screens[..1], &config)?, fallback);
-        let partial = Bounds { x: 1919, ..exact };
+        let partial = Bounds {
+            x: 1800,
+            y: 1408,
+            ..exact
+        };
         assert_eq!(placement(Some(partial), &screens, &config)?, partial);
         for invalid in [
             Bounds {
@@ -192,6 +202,10 @@ mod tests {
                 ..exact
             },
             Bounds { x: -32000, ..exact },
+            Bounds { x: 1801, ..exact },
+            Bounds { x: 1919, ..exact },
+            Bounds { y: 39, ..exact },
+            Bounds { y: 1409, ..exact },
             Bounds { x: 1920, ..exact },
             Bounds {
                 y: 40 - 840,

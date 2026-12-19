@@ -54,3 +54,37 @@ test("reset replaces unsent patches and orders later changes after the reset", a
   await writes.flush();
   assert.deepEqual(calls, [{ kind: "reset" }, patch({ customFont: null, uiFont: "system" })]);
 });
+
+test("import discards a failed retry and never replays it after restore", async () => {
+  const calls = [];
+  let draft;
+  const writes = new SettingsWrites(async edit => {
+    calls.push(edit);
+    if (calls.length === 1) throw Error("disk full");
+  }, next => { draft = next; }, assert.fail);
+  writes.update(patch({ gap: 12 }), true);
+  await assert.rejects(writes.flush(), /disk full/);
+  await writes.prepareImport();
+  assert.deepEqual(draft, {});
+  await writes.flush();
+  assert.equal(calls.length, 1);
+  writes.update(patch({ gap: 5 }), true);
+  await writes.prepareImport();
+  assert.deepEqual(calls[1], patch({ gap: 5 }));
+});
+
+test("import waits for an in-flight failure and clears its preview", async () => {
+  const save = Promise.withResolvers();
+  const errors = [];
+  let draft;
+  const writes = new SettingsWrites(() => save.promise, next => { draft = next; }, e => errors.push(e));
+  writes.update(patch({ edgeOffset: 8 }), true);
+  const pending = writes.flush();
+  const ready = writes.prepareImport();
+  save.reject(Error("write failed"));
+  await assert.rejects(pending, /write failed/);
+  await ready;
+  assert.deepEqual(draft, {});
+  assert.equal(errors.length, 1);
+  await writes.flush();
+});

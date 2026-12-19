@@ -135,8 +135,8 @@ export function GroupDrawer({ snapshot, message, report }: { snapshot: Snapshot;
     },
     clear() { setExternalIndex(null); },
   });
-  useLayoutEffect(() => { clearTile(); }, [view?.opening, requested?.closing, clearTile]);
-  useLayoutEffect(() => { if (tile.current && !tile.current.remove) clearTile(); }, [view?.id, clearTile, tile]);
+  useLayoutEffect(() => { clearTile(); }, [view?.opening, clearTile]);
+  useLayoutEffect(() => { if (tile.current && !tile.current.remove) clearTile(); }, [view?.id, requested?.closing, clearTile, tile]);
   const generation = view?.generation;
   const opening = view?.opening;
   const closing = requested?.closing;

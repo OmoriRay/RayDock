@@ -47,13 +47,25 @@ fn excluded(name: &str) -> bool {
 }
 
 pub fn scan(root: &Path) -> Result<Vec<LibraryIcon>> {
+    scan_with(root, |dir| fs::read_dir(dir))
+}
+
+fn scan_with(
+    root: &Path,
+    read_dir: impl Fn(&Path) -> io::Result<fs::ReadDir>,
+) -> Result<Vec<LibraryIcon>> {
     let mut icons = Vec::new();
     if root.as_os_str().is_empty() || !root.try_exists()? {
         return Ok(icons);
     }
     let mut dirs = vec![root.to_owned()];
     while let Some(dir) = dirs.pop() {
-        for entry in fs::read_dir(dir)? {
+        let entries = match read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(err) if dir != root && err.kind() == io::ErrorKind::PermissionDenied => continue,
+            Err(err) => return Err(err.into()),
+        };
+        for entry in entries {
             let entry = entry?;
             let meta = entry.metadata()?;
             if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
@@ -123,6 +135,33 @@ pub fn resolve_under(canonical_root: &Path, relative: &Path) -> Result<PathBuf> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn denied_subdirectories_are_skipped_but_root_and_io_errors_surface() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let denied = root.join("private");
+        fs::create_dir(&denied)?;
+        fs::write(root.join("keep.png"), [])?;
+        let read = |dir: &Path| {
+            if dir == denied {
+                Err(io::ErrorKind::PermissionDenied.into())
+            } else {
+                fs::read_dir(dir)
+            }
+        };
+        let icons = scan_with(root, read)?;
+        assert_eq!(icons.len(), 1);
+        assert_eq!(icons[0].name, "keep.png");
+        assert!(scan_with(&denied, read).is_err());
+        assert!(scan_with(root, |dir| if dir == denied {
+            Err(io::ErrorKind::Other.into())
+        } else {
+            fs::read_dir(dir)
+        })
+        .is_err());
+        Ok(())
+    }
 
     #[test]
     fn nested_scan_returns_sorted_relative_paths_for_all_formats() -> Result<()> {

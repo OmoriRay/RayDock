@@ -33,6 +33,7 @@ function Editor({ initial, icon, relocate, snapshot, report, cancel, remove, onS
   const { settings } = snapshot.config;
   const [iconShape, setIconShape] = useState(item?.iconShape);
   const [radius, setRadius] = useState(item?.iconRadius);
+  const latestRadius = useRef(radius);
   const iconRadius = radius ?? settings.iconRadius;
   const borderRadius = iconBorderRadius(iconShape ?? settings.iconShape, iconShape ? iconRadius : settings.iconRadius);
   const [picker, setPicker] = useState(false);
@@ -40,33 +41,50 @@ function Editor({ initial, icon, relocate, snapshot, report, cancel, remove, onS
   const pending = useRef<Promise<void>>(undefined);
   const autoName = useRef("");
   const [preview, setPreview] = useState<{ path: string; url: string }>();
-  useEffect(() => () => { if (preview) URL.revokeObjectURL(preview.url); }, [preview]);
-  const direct = !/(?:\.lnk$|^[a-z][a-z0-9+.-]+:)/i.test(path.trim());
+  const mounted = useRef(false);
+  const previewUrl = useRef<string>(undefined);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      if (previewUrl.current) URL.revokeObjectURL(previewUrl.current);
+    };
+  }, []);
+  const targetPath = path.trim();
+  const hasScheme = /^[a-z][a-z0-9+.-]+:/i.test(targetPath);
+  const direct = !hasScheme && !/\.lnk$/i.test(targetPath);
   const image = selected ? imageSource(selected) : preview?.path === path && (!item?.customIcon || resetIcon) ? preview.url
     : !resetIcon && initial ? iconSource(initial) : undefined;
 
   async function selectTarget(folder: boolean) {
     try {
-      const target = await send<[string, string, number[] | null] | null>("pick_target", { folder });
-      if (!target) return;
+      const target = await send<[string, string, number[] | null] | null>("pick_target", { folder, initialDir: path });
+      if (!target || !mounted.current) return;
       const [next, display, bytes] = target;
       setPath(next);
       if (!item && (!name || name === autoName.current)) setName(display);
       autoName.current = display;
-      setPreview(bytes ? { path: next, url: URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: "image/png" })) } : undefined);
+      if (previewUrl.current) URL.revokeObjectURL(previewUrl.current);
+      previewUrl.current = bytes ? URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: "image/png" })) : undefined;
+      setPreview(previewUrl.current ? { path: next, url: previewUrl.current } : undefined);
+    } catch (error) { report(errorText(error)); }
+  }
+  async function openLocation() {
+    try {
+      await send("open_target_location", { path: targetPath });
     } catch (error) { report(errorText(error)); }
   }
   async function browseWorkingDir() {
     try {
-      const folder = await send<string | null>("pick_folder");
+      const folder = await send<string | null>("pick_folder", { initialDir: workingDir.trim() || path });
       if (folder) setWorkingDir(folder);
     } catch (error) { report(errorText(error)); }
   }
 
-  const dirty = item ? name !== item.name || path !== item.path || workingDir !== item.workingDir
+  const dirty = () => item ? name !== item.name || path !== item.path || workingDir !== item.workingDir
     || args !== item.args || runAsAdmin !== !!item.runAsAdmin || selected !== undefined
-    || (resetIcon && item.customIcon) || iconShape !== item.iconShape || radius !== item.iconRadius
-    : Boolean(path.trim() || name.trim() || workingDir || args || selected || iconShape || runAsAdmin);
+    || (resetIcon && item.customIcon) || iconShape !== item.iconShape || latestRadius.current !== item.iconRadius
+    : Boolean(path.trim());
 
   function save() {
     if (pending.current) return pending.current;
@@ -75,7 +93,7 @@ function Editor({ initial, icon, relocate, snapshot, report, cancel, remove, onS
     pending.current = trackWrite(iconPixels(selected).then(pixels => send<Snapshot>("save_item", { draft: {
       expected: item, id: item?.id, name, path, workingDir: direct ? workingDir : "", args: direct ? args : "",
       iconPath: selected, iconPixels: pixels, resetIcon, relocate, iconShape, runAsAdmin,
-      iconRadius: iconShape === "rounded" ? radius : iconShape === item?.iconShape ? item?.iconRadius : undefined,
+      iconRadius: iconShape === "rounded" ? latestRadius.current : iconShape === item?.iconShape ? item?.iconRadius : undefined,
     } })).then(saved => {
       onSaved(saved, item?.id ?? saved.config.items.at(-1)!.id);
       report("");
@@ -87,7 +105,7 @@ function Editor({ initial, icon, relocate, snapshot, report, cancel, remove, onS
     return pending.current;
   }
   useLayoutEffect(() => {
-    flushRef.current = () => pending.current ?? (dirty ? save() : Promise.resolve());
+    flushRef.current = () => pending.current ?? (dirty() ? save() : Promise.resolve());
     return () => { flushRef.current = undefined; };
   });
   return (
@@ -108,10 +126,13 @@ function Editor({ initial, icon, relocate, snapshot, report, cancel, remove, onS
         </label>
         <div className="field">
           <label htmlFor="shortcut-path">目标</label>
-          <div className="inline-field">
+          <div className="inline-field shortcut-target">
             <input id="shortcut-path" autoFocus={relocate} required value={path} onChange={event => setPath(event.target.value)} placeholder="C:\Apps\Tool.exe 或 https://example.com" />
-            <button className="secondary" type="button" onClick={() => void selectTarget(false)}>文件</button>
-            <button className="secondary" type="button" onClick={() => void selectTarget(true)}>文件夹</button>
+            <div className="inline-field">
+              <button className="secondary" type="button" onClick={() => void selectTarget(false)}>选文件</button>
+              <button className="secondary" type="button" onClick={() => void selectTarget(true)}>选文件夹</button>
+              <button className="secondary" type="button" disabled={!targetPath || hasScheme} onClick={() => void openLocation()}>打开位置</button>
+            </div>
           </div>
         </div>
         {direct && <>
@@ -127,7 +148,8 @@ function Editor({ initial, icon, relocate, snapshot, report, cancel, remove, onS
           <IosSegmented label="快捷方式图标形状" value={iconShape} options={shortcutShapeOptions} onChange={setIconShape} />
         </div>
         <CollapsibleRows open={iconShape === "rounded"}>
-          <IosSliderRow icon="radius" label="圆角半径" value={iconRadius} min={0} max={32} unit=" px" onChange={setRadius} />
+          <IosSliderRow icon="radius" label="圆角半径" value={iconRadius} min={0} max={32} unit=" px"
+            onChange={value => { latestRadius.current = value; setRadius(value); }} />
         </CollapsibleRows>
         <IosSwitch icon="admin" label="始终以管理员身份运行" detail="点击 Dock 图标时自动以管理员身份运行"
           checked={runAsAdmin} update={setRunAsAdmin} />
@@ -387,8 +409,8 @@ export function ShortcutsManager({ destination, snapshot, scanDirs, onChangeScan
     </header>
     {localPicker !== undefined && <LocalAppPicker items={pickerGroup?.children ?? (localPicker === null ? items : [])}
       scanDirs={scanDirs} onChangeScanDirs={onChangeScanDirs} busy={busy} message={message} close={() => setLocalPicker(undefined)}
-      add={({ name, target }) => perform(async () => {
-        const next = await send<Snapshot>("save_item", { draft: { groupId: localPicker, name, path: target, workingDir: "", args: "", resetIcon: false } });
+      add={({ name, target, workingDir = "", args = "", iconSource }) => perform(async () => {
+        const next = await send<Snapshot>("save_item", { draft: { groupId: localPicker, name, path: target, workingDir, args, iconSource, resetIcon: false } });
         accept(next);
       })} />}
     {message && <div className="settings-error" role="alert">{message}</div>}

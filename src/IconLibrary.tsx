@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties } from "react";
 import { Glyph } from "./Glyph";
+import { rasterSize } from "./iconShape";
 import { OverlayScrollbar } from "./SettingsUi";
 import { errorText, imageSource, send } from "./model";
 import type { LibraryIcon, Report } from "./model";
@@ -19,10 +20,10 @@ export async function iconPixels(path?: string) {
   image.crossOrigin = "anonymous";
   image.src = imageSource(path);
   await image.decode();
-  const scale = 256 / Math.max(image.naturalWidth, image.naturalHeight);
+  const { width, height } = rasterSize(image);
   const canvas = document.createElement("canvas");
-  canvas.width = Math.max(1, Math.round(image.naturalWidth * scale));
-  canvas.height = Math.max(1, Math.round(image.naturalHeight * scale));
+  canvas.width = Math.max(1, Math.round(width));
+  canvas.height = Math.max(1, Math.round(height));
   const ctx = canvas.getContext("2d");
   if (!ctx) throw new Error("无法转换图标。");
   ctx.drawImage(image, 0, 0, canvas.width, canvas.height);

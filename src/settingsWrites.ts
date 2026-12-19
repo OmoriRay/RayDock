@@ -4,6 +4,7 @@ export class SettingsWrites {
   private pending: SettingsUpdate[] = [];
   private active?: SettingsUpdate;
   private running?: Promise<void>;
+  private failed = false;
   private timer?: ReturnType<typeof setTimeout>;
   private save: (update: SettingsUpdate) => Promise<void>;
   private preview: (patch: SettingsPatch) => void;
@@ -39,8 +40,25 @@ export class SettingsWrites {
     else start();
   }
 
+  async prepareImport() {
+    clearTimeout(this.timer);
+    if (!this.failed) {
+      try {
+        await this.flush();
+        return;
+      } catch (error) {
+        this.onError(error);
+      }
+    }
+    // A retained retry must neither block restore nor replay over the restored snapshot.
+    this.pending = [];
+    this.failed = false;
+    this.publish();
+  }
+
   flush(): Promise<void> {
     clearTimeout(this.timer);
+    this.failed = false;
     return this.running ??= Promise.resolve().then(async () => {
       try {
         while ((this.active = this.pending.shift())) {
@@ -49,6 +67,7 @@ export class SettingsWrites {
           this.publish();
         }
       } catch (error) {
+        this.failed = true;
         // Retain the failed edit for retry, giving newer edits to the same field precedence.
         const next = this.pending[0];
         if (next?.kind !== "reset" && this.active) {
